@@ -27,6 +27,7 @@
 #include <vector>
 #include <string>
 #include <memory>
+#include <mutex>
 #include <optional>
 
 namespace libretrodroid {
@@ -45,6 +46,8 @@ public:
     static retro_vfs_interface* getInterface();
     void initialize(std::vector<VFSFile> files);
     void deinitialize();
+    void registerTempFile(VFSFile file);
+    void unregisterTempFile(const std::string& virtualPath);
 
 private:
     VFS() {}
@@ -52,7 +55,7 @@ private:
     struct retro_vfs_file_handle* virtualOpen(const char *path, unsigned mode, unsigned hints);
     int virtualStat(const char *path, int64_t *size);
 
-    VFSFile* findVirtualFile(const char* path);
+    VFSFile* findVirtualFileLocked(const char* path);
 
 public:
 
@@ -80,7 +83,9 @@ public:
     static int stat64(const char *path, int64_t *size);
 
 private:
+    std::mutex filesMutex;
     std::vector<VFSFile> virtualFiles;
+    std::vector<VFSFile> tempVirtualFiles;
 
 };
 

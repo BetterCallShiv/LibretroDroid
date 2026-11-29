@@ -213,17 +213,35 @@ retro_vfs_interface * VFS::getInterface() {
 }
 
 void VFS::initialize(std::vector<VFSFile> files) {
+    std::lock_guard<std::mutex> lock(filesMutex);
     this->virtualFiles = std::move(files);
 }
 
 void VFS::deinitialize() {
+    std::lock_guard<std::mutex> lock(filesMutex);
     virtualFiles.clear();
+}
+
+void VFS::registerTempFile(VFSFile file) {
+    std::lock_guard<std::mutex> lock(filesMutex);
+    tempVirtualFiles.push_back(std::move(file));
+}
+
+void VFS::unregisterTempFile(const std::string& virtualPath) {
+    std::lock_guard<std::mutex> lock(filesMutex);
+    for (auto it = tempVirtualFiles.begin(); it != tempVirtualFiles.end(); ++it) {
+        if (it->getFileName() == virtualPath) {
+            tempVirtualFiles.erase(it);
+            return;
+        }
+    }
 }
 
 struct retro_vfs_file_handle* VFS::virtualOpen(const char *path, unsigned int mode, unsigned int hints) {
     LOGV("VFS Calling open: %s %i", path, mode);
 
-    VFSFile* virtualFile = findVirtualFile(path);
+    std::lock_guard<std::mutex> lock(filesMutex);
+    VFSFile* virtualFile = findVirtualFileLocked(path);
 
     if (virtualFile == nullptr) {
         return nullptr;
@@ -231,11 +249,21 @@ struct retro_vfs_file_handle* VFS::virtualOpen(const char *path, unsigned int mo
 
     LOGD("VFS Performing virtual file open: %s", virtualFile->getFileName().data());
 
-    auto stream = new retro_vfs_file_handle;
-
     int duplicateFD = dup(virtualFile->getFD());
+    if (duplicateFD < 0) {
+        return nullptr;
+    }
+
+    lseek(duplicateFD, 0, SEEK_SET);
     FILE* file = fdopen(duplicateFD, "rb");
+    if (file == nullptr) {
+        ::close(duplicateFD);
+        return nullptr;
+    }
+
+    auto stream = new retro_vfs_file_handle;
     size_t size = Utils::getFileSize(file);
+    rewind(file);
 
     LOGV("VFS Virtual file size: %zu", size);
 
@@ -258,7 +286,8 @@ int VFS::virtualStat(const char *path, int64_t *size) {
         return 0;
     }
 
-    VFSFile *virtualFile = findVirtualFile(path);
+    std::lock_guard<std::mutex> lock(filesMutex);
+    VFSFile *virtualFile = findVirtualFileLocked(path);
     if (virtualFile == nullptr) {
         return 0;
     }
@@ -274,8 +303,16 @@ int VFS::virtualStat(const char *path, int64_t *size) {
     return RETRO_VFS_STAT_IS_VALID;
 }
 
-VFSFile* VFS::findVirtualFile(const char *path) {
+VFSFile* VFS::findVirtualFileLocked(const char *path) {
+    if (path == nullptr) {
+        return nullptr;
+    }
     for (auto& virtualFile : virtualFiles) {
+        if (strcmp(path, virtualFile.getFileName().data()) == 0) {
+            return &virtualFile;
+        }
+    }
+    for (auto& virtualFile : tempVirtualFiles) {
         if (strcmp(path, virtualFile.getFileName().data()) == 0) {
             return &virtualFile;
         }

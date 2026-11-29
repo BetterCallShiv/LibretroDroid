@@ -666,6 +666,22 @@ JNIEXPORT jstring JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_generat
     return env->NewStringUTF(hash.c_str());
 }
 
+JNIEXPORT jstring JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_generateRetroAchievementsHashFromFd(
+    JNIEnv* env,
+    jclass obj,
+    jint jConsoleId,
+    jint jFd,
+    jstring jFileName
+) {
+    std::string fileName = jFileName ? JniString(env, jFileName).stdString() : "";
+    std::string hash = RetroAchievementsManager::getInstance().generateHashFromFd(
+        (uint32_t) jConsoleId,
+        (int) jFd,
+        fileName
+    );
+    return env->NewStringUTF(hash.c_str());
+}
+
 JNIEXPORT void JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_sendRetroAchievementsServerResponse(
     JNIEnv* env,
     jclass obj,

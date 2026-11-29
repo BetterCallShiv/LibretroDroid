@@ -167,6 +167,12 @@ public class LibretroDroid {
         byte[] buffer
     );
 
+    public static native String generateRetroAchievementsHashFromFd(
+        int consoleId,
+        int fd,
+        String fileName
+    );
+
     public static native void sendRetroAchievementsServerResponse(
         long requestId,
         int statusCode,

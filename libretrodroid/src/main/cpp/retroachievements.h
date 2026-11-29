@@ -31,6 +31,7 @@ public:
     void login(const std::string& username, const std::string& passwordOrToken, bool isPassword);
     void loadGame(uint32_t consoleId, const std::string& hash, const std::string& gamePath, const uint8_t* buffer = nullptr, size_t bufferSize = 0);
     std::string generateHash(uint32_t consoleId, const std::string& gamePath, const uint8_t* buffer = nullptr, size_t bufferSize = 0);
+    std::string generateHashFromFd(uint32_t consoleId, int fd, const std::string& fileName);
     void onGameLoadedInCore();
     void doFrame();
     void idle();

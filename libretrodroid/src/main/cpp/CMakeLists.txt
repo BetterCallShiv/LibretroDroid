@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.13.2)
 # now build app's shared lib
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -std=c++17 -Wall")
 
-add_definitions("-DVFS_FRONTEND -DHAVE_STRL")
+add_definitions("-DVFS_FRONTEND -DHAVE_STRL -DHAVE_CHD -DHAVE_ZLIB -DHAVE_7ZIP -DWANT_RAW_DATA_SECTOR")
 
 # Let's include oboe
 set (OBOE_DIR oboe)
@@ -11,15 +11,35 @@ add_subdirectory (${OBOE_DIR} oboe)
 include_directories (${OBOE_DIR}/include)
 include_directories (${OBOE_DIR}/src)
 
+include_directories("libretro/deps/libchdr-override")
 include_directories("libretro/libretro-common/include")
+include_directories("libretro/deps/lzma")
 include_directories("rcheevos/include")
 include_directories("rcheevos/src")
 
 set (LIBRETRO_COMMON
+        libretro/deps/lzma/LzmaDec.c
         libretro/libretro-common/vfs/vfs_implementation.c
         libretro/libretro-common/string/stdstring.c
         libretro/libretro-common/encodings/encoding_utf.c
+        libretro/libretro-common/encodings/encoding_crc32.c
         libretro/libretro-common/file/file_path.c
+        libretro/libretro-common/file/file_path_io.c
+        libretro/libretro-common/streams/file_stream.c
+        libretro/libretro-common/streams/interface_stream.c
+        libretro/libretro-common/streams/memory_stream.c
+        libretro/libretro-common/streams/trans_stream.c
+        libretro/libretro-common/streams/trans_stream_pipe.c
+        libretro/libretro-common/streams/trans_stream_zlib.c
+        libretro/libretro-common/streams/rzip_stream.c
+        libretro/libretro-common/streams/chd_stream.c
+        libretro/libretro-common/formats/cdfs/cdfs.c
+        libretro/libretro-common/formats/libchdr/libchdr_bitstream.c
+        libretro/libretro-common/formats/libchdr/libchdr_cdrom.c
+        libretro/libretro-common/formats/libchdr/libchdr_chd.c
+        libretro/libretro-common/formats/libchdr/libchdr_huffman.c
+        libretro/deps/libchdr/libchdr_lzma.c
+        libretro/libretro-common/formats/libchdr/libchdr_zlib.c
         libretro/libretro-common/time/rtime.c
 )
 
@@ -114,4 +134,5 @@ target_link_libraries(libretrodroid
                       EGL
                       oboe
                       GLESv3
+                      z
 )
