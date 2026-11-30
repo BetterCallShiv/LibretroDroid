@@ -54,10 +54,11 @@ public:
         bool linear,
         bool repeat,
         bool includeDepth,
-        bool includeStencil
+        bool includeStencil,
+        unsigned int existingFramebuffer = 0
     );
 
-    static void deleteFramebuffer(std::unique_ptr<Framebuffer> data);
+    static void deleteFramebuffer(std::unique_ptr<Framebuffer> data, bool deleteFramebufferObject = true);
 };
 
 }

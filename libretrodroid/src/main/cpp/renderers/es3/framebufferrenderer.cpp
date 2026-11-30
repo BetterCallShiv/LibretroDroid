@@ -53,14 +53,16 @@ void FramebufferRenderer::onNewFrame(const void *data, unsigned width, unsigned 
 void FramebufferRenderer::initializeBuffers() {
     framebuffers = ES3Utils::buildShaderPasses(width, height, shaders);
 
-    ES3Utils::deleteFramebuffer(std::move(framebuffer));
+    unsigned int existingFramebuffer = framebuffer ? framebuffer->framebuffer : 0;
+    ES3Utils::deleteFramebuffer(std::move(framebuffer), false);
     framebuffer = ES3Utils::createFramebuffer(
         width,
         height,
         shaders.linearTexture,
         false,
         depth,
-        stencil
+        stencil,
+        existingFramebuffer
     );
 
     glBindFramebuffer(GL_FRAMEBUFFER, framebuffer->framebuffer);

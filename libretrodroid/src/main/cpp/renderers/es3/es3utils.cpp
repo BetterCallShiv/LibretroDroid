@@ -27,13 +27,18 @@ std::unique_ptr<ES3Utils::Framebuffer> ES3Utils::createFramebuffer(
     bool linear,
     bool repeat,
     bool includeDepth,
-    bool includeStencil
+    bool includeStencil,
+    unsigned int existingFramebuffer
 ) {
     auto result = std::make_unique<Framebuffer>();
     result->width = width;
     result->height = height;
 
-    glGenFramebuffers(1, &result->framebuffer);
+    if (existingFramebuffer != 0) {
+        result->framebuffer = existingFramebuffer;
+    } else {
+        glGenFramebuffers(1, &result->framebuffer);
+    }
     glGenTextures(1, &result->texture);
 
     if (includeDepth) {
@@ -66,6 +71,8 @@ std::unique_ptr<ES3Utils::Framebuffer> ES3Utils::createFramebuffer(
             GL_RENDERBUFFER,
             result->depth.value()
         );
+    } else if (existingFramebuffer != 0) {
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, 0);
     }
 
     if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
@@ -80,13 +87,17 @@ std::unique_ptr<ES3Utils::Framebuffer> ES3Utils::createFramebuffer(
     return result;
 }
 
-void ES3Utils::deleteFramebuffer(std::unique_ptr<ES3Utils::Framebuffer> data) {
+void ES3Utils::deleteFramebuffer(std::unique_ptr<ES3Utils::Framebuffer> data, bool deleteFramebufferObject) {
     if (data == nullptr) {
         return;
     }
 
-    glDeleteFramebuffers(1, &data->framebuffer);
-    glDeleteTextures(1, &data->texture);
+    if (deleteFramebufferObject && data->framebuffer != 0) {
+        glDeleteFramebuffers(1, &data->framebuffer);
+    }
+    if (data->texture != 0) {
+        glDeleteTextures(1, &data->texture);
+    }
 
     if (data->depth.has_value()) {
         glDeleteRenderbuffers(1, &data->depth.value());

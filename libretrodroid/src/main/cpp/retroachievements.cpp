@@ -4,11 +4,19 @@
 #include "environment.h"
 #include "vfs/vfs.h"
 
+#include <algorithm>
 #include <atomic>
+#include <cctype>
+#include <cerrno>
 #include <cstring>
 #include <cstdio>
+#include <memory>
 #include <mutex>
 #include <unistd.h>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+#include <zlib.h>
 
 extern "C" {
 #include <streams/file_stream.h>
@@ -25,6 +33,474 @@ namespace {
 static std::once_flag g_hash_init_once;
 static rc_hash_cdreader_t g_default_cdreader{};
 
+struct ZipEntryInfo {
+    std::string name;
+    uint16_t method = 0;
+    uint64_t compressedSize = 0;
+    uint64_t uncompressedSize = 0;
+    uint64_t localHeaderOffset = 0;
+    uint64_t dataOffset = 0;
+    bool dataOffsetResolved = false;
+};
+
+static uint16_t readLe16(const uint8_t* p) {
+    return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
+}
+
+static uint32_t readLe32(const uint8_t* p) {
+    return static_cast<uint32_t>(p[0]) |
+           (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) |
+           (static_cast<uint32_t>(p[3]) << 24);
+}
+
+static uint64_t readLe64(const uint8_t* p) {
+    uint64_t v = 0;
+    for (int i = 7; i >= 0; --i) {
+        v = (v << 8) | p[i];
+    }
+    return v;
+}
+
+static bool preadExact(int fd, void* dst, size_t len, uint64_t offset) {
+    auto* out = static_cast<uint8_t*>(dst);
+    size_t done = 0;
+    while (done < len) {
+        ssize_t n = pread(fd, out + done, len - done, static_cast<off64_t>(offset + done));
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) continue;
+            return false;
+        }
+        done += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+static std::string normalizeSlashes(const std::string& path) {
+    std::string out = path;
+    std::replace(out.begin(), out.end(), '\\', '/');
+    return out;
+}
+
+static bool equalsIgnoreCase(const std::string& a, const std::string& b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(a[i])) !=
+            std::tolower(static_cast<unsigned char>(b[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool endsWithIgnoreCase(const std::string& s, const std::string& suffix) {
+    if (s.size() < suffix.size()) return false;
+    return equalsIgnoreCase(s.substr(s.size() - suffix.size()), suffix);
+}
+
+struct ZipSession {
+    int fd = -1;
+    std::mutex ioMutex;
+    std::vector<ZipEntryInfo> entries;
+
+    ~ZipSession() {
+        if (fd >= 0) {
+            close(fd);
+            fd = -1;
+        }
+    }
+
+    ZipEntryInfo* findEntry(const std::string& relPath) {
+        std::string norm = normalizeSlashes(relPath);
+        while (!norm.empty() && norm[0] == '/') norm.erase(0, 1);
+
+        for (auto& entry : entries) {
+            if (equalsIgnoreCase(entry.name, norm)) {
+                return &entry;
+            }
+        }
+        size_t slash = norm.find_last_of('/');
+        std::string targetBase = (slash == std::string::npos) ? norm : norm.substr(slash + 1);
+        for (auto& entry : entries) {
+            size_t eSlash = entry.name.find_last_of('/');
+            std::string entryBase = (eSlash == std::string::npos) ? entry.name : entry.name.substr(eSlash + 1);
+            if (equalsIgnoreCase(entryBase, targetBase)) {
+                return &entry;
+            }
+        }
+        return nullptr;
+    }
+
+    bool resolveDataOffset(ZipEntryInfo& entry) {
+        std::lock_guard<std::mutex> lock(ioMutex);
+        if (entry.dataOffsetResolved) return true;
+        uint8_t lfh[30]{};
+        if (!preadExact(fd, lfh, sizeof(lfh), entry.localHeaderOffset)) {
+            return false;
+        }
+        if (readLe32(lfh) != 0x04034b50u) {
+            return false;
+        }
+        uint16_t nameLen = readLe16(lfh + 26);
+        uint16_t extraLen = readLe16(lfh + 28);
+        entry.dataOffset = entry.localHeaderOffset + 30ull + nameLen + extraLen;
+        entry.dataOffsetResolved = true;
+        return true;
+    }
+};
+
+static std::shared_ptr<ZipSession> parseZipSession(int dupFd) {
+    off64_t endOff = lseek64(dupFd, 0, SEEK_END);
+    if (endOff < 22) return nullptr;
+    uint64_t archiveSize = static_cast<uint64_t>(endOff);
+
+    size_t tailSize = static_cast<size_t>(std::min<uint64_t>(archiveSize, 65557ull));
+    uint64_t tailStart = archiveSize - tailSize;
+    std::vector<uint8_t> tail(tailSize);
+    if (!preadExact(dupFd, tail.data(), tailSize, tailStart)) {
+        return nullptr;
+    }
+
+    int64_t eocdIdx = -1;
+    for (int64_t i = static_cast<int64_t>(tailSize) - 22; i >= 0; --i) {
+        if (readLe32(tail.data() + i) == 0x06054b50u) {
+            eocdIdx = i;
+            break;
+        }
+    }
+    if (eocdIdx < 0) return nullptr;
+
+    uint64_t totalEntries = readLe16(tail.data() + eocdIdx + 10);
+    uint64_t cdSize = readLe32(tail.data() + eocdIdx + 12);
+    uint64_t cdOffset = readLe32(tail.data() + eocdIdx + 16);
+    uint64_t eocdAbs = tailStart + static_cast<uint64_t>(eocdIdx);
+
+    if ((totalEntries == 0xFFFFu || cdSize == 0xFFFFFFFFu || cdOffset == 0xFFFFFFFFu) && eocdAbs >= 76) {
+        uint8_t loc[20]{};
+        if (preadExact(dupFd, loc, sizeof(loc), eocdAbs - 20) && readLe32(loc) == 0x07064b50u) {
+            uint64_t eocd64Abs = readLe64(loc + 8);
+            uint8_t hdr64[56]{};
+            if (eocd64Abs + 56 <= archiveSize &&
+                preadExact(dupFd, hdr64, sizeof(hdr64), eocd64Abs) &&
+                readLe32(hdr64) == 0x06064b50u) {
+                totalEntries = readLe64(hdr64 + 32);
+                cdSize = readLe64(hdr64 + 40);
+                cdOffset = readLe64(hdr64 + 48);
+            }
+        }
+    }
+
+    if (cdSize == 0 || cdSize > 16ull * 1024ull * 1024ull || cdOffset + cdSize > archiveSize) {
+        return nullptr;
+    }
+
+    std::vector<uint8_t> cd(static_cast<size_t>(cdSize));
+    if (!preadExact(dupFd, cd.data(), cd.size(), cdOffset)) {
+        return nullptr;
+    }
+
+    auto session = std::make_shared<ZipSession>();
+    session->fd = dupFd;
+
+    size_t pos = 0;
+    while (pos + 46 <= cd.size() && session->entries.size() < totalEntries) {
+        if (readLe32(cd.data() + pos) != 0x02014b50u) break;
+
+        uint16_t flags = readLe16(cd.data() + pos + 8);
+        uint16_t method = readLe16(cd.data() + pos + 10);
+        uint64_t compSize = readLe32(cd.data() + pos + 20);
+        uint64_t uncompSize = readLe32(cd.data() + pos + 24);
+        uint16_t nameLen = readLe16(cd.data() + pos + 28);
+        uint16_t extraLen = readLe16(cd.data() + pos + 30);
+        uint16_t commentLen = readLe16(cd.data() + pos + 32);
+        uint64_t lfhOff = readLe32(cd.data() + pos + 42);
+
+        size_t nextPos = pos + 46ull + nameLen + extraLen + commentLen;
+        if (nextPos > cd.size()) break;
+
+        if (extraLen >= 4) {
+            size_t epos = pos + 46ull + nameLen;
+            size_t eend = epos + extraLen;
+            while (epos + 4 <= eend) {
+                uint16_t hid = readLe16(cd.data() + epos);
+                uint16_t hsz = readLe16(cd.data() + epos + 2);
+                if (hid == 0x0001u && epos + 4 + hsz <= eend) {
+                    size_t fpos = epos + 4;
+                    if (uncompSize == 0xFFFFFFFFu && fpos + 8 <= epos + 4 + hsz) {
+                        uncompSize = readLe64(cd.data() + fpos);
+                        fpos += 8;
+                    }
+                    if (compSize == 0xFFFFFFFFu && fpos + 8 <= epos + 4 + hsz) {
+                        compSize = readLe64(cd.data() + fpos);
+                        fpos += 8;
+                    }
+                    if (lfhOff == 0xFFFFFFFFu && fpos + 8 <= epos + 4 + hsz) {
+                        lfhOff = readLe64(cd.data() + fpos);
+                    }
+                    break;
+                }
+                epos += 4ull + hsz;
+            }
+        }
+
+        std::string entryName(reinterpret_cast<const char*>(cd.data() + pos + 46), nameLen);
+        entryName = normalizeSlashes(entryName);
+        const bool isDir = !entryName.empty() && entryName.back() == '/';
+        const bool isEncrypted = (flags & 0x0001u) != 0;
+        const bool isMacOsMeta = entryName.rfind("__MACOSX/", 0) == 0 ||
+                                 entryName.find("/__MACOSX/") != std::string::npos;
+        size_t slash = entryName.find_last_of('/');
+        std::string base = (slash == std::string::npos) ? entryName : entryName.substr(slash + 1);
+        if (!isDir && !isEncrypted && !isMacOsMeta && base.rfind("._", 0) != 0 &&
+            (method == 0 || method == 8)) {
+            ZipEntryInfo info;
+            info.name = std::move(entryName);
+            info.method = method;
+            info.compressedSize = compSize;
+            info.uncompressedSize = uncompSize;
+            info.localHeaderOffset = lfhOff;
+            session->entries.push_back(std::move(info));
+        }
+
+        pos = nextPos;
+    }
+
+    if (session->entries.empty()) {
+        session->fd = -1;
+        return nullptr;
+    }
+    return session;
+}
+
+class ZipFileHandle {
+public:
+    ZipFileHandle(std::shared_ptr<ZipSession> s, ZipEntryInfo* e)
+        : session(std::move(s)), entry(e) {}
+
+    ~ZipFileHandle() {
+        if (zsInitialized) {
+            inflateEnd(&zs);
+            zsInitialized = false;
+        }
+    }
+
+    void seek(int64_t offset, int origin) {
+        int64_t next = 0;
+        if (origin == SEEK_SET) {
+            next = offset;
+        } else if (origin == SEEK_CUR) {
+            next = static_cast<int64_t>(pos) + offset;
+        } else if (origin == SEEK_END) {
+            next = static_cast<int64_t>(entry->uncompressedSize) + offset;
+        }
+        if (next < 0) next = 0;
+        if (static_cast<uint64_t>(next) > entry->uncompressedSize) {
+            next = static_cast<int64_t>(entry->uncompressedSize);
+        }
+        pos = static_cast<uint64_t>(next);
+    }
+
+    int64_t tell() const {
+        return static_cast<int64_t>(pos);
+    }
+
+    size_t read(void* outBuf, size_t requestedBytes) {
+        if (!outBuf || requestedBytes == 0 || pos >= entry->uncompressedSize) {
+            return 0;
+        }
+        if (!session->resolveDataOffset(*entry)) {
+            return 0;
+        }
+
+        size_t toRead = static_cast<size_t>(
+            std::min<uint64_t>(requestedBytes, entry->uncompressedSize - pos)
+        );
+        if (entry->method == 0) {
+            std::lock_guard<std::mutex> lock(session->ioMutex);
+            if (!preadExact(session->fd, outBuf, toRead, entry->dataOffset + pos)) {
+                return 0;
+            }
+            pos += toRead;
+            return toRead;
+        }
+
+        if (entry->method != 8) {
+            return 0;
+        }
+
+        auto* dst = static_cast<uint8_t*>(outBuf);
+        size_t copiedTotal = 0;
+        if (pos < headCache.size()) {
+            size_t avail = std::min(toRead, headCache.size() - static_cast<size_t>(pos));
+            memcpy(dst, headCache.data() + pos, avail);
+            pos += avail;
+            copiedTotal += avail;
+            if (copiedTotal == toRead) {
+                return copiedTotal;
+            }
+        }
+
+        if (!window.empty() && pos >= windowStart && pos < windowStart + window.size()) {
+            size_t offsetInWin = static_cast<size_t>(pos - windowStart);
+            size_t avail = std::min(toRead - copiedTotal, window.size() - offsetInWin);
+            memcpy(dst + copiedTotal, window.data() + offsetInWin, avail);
+            pos += avail;
+            copiedTotal += avail;
+            if (copiedTotal == toRead) {
+                return copiedTotal;
+            }
+        }
+
+        const uint64_t targetEnd = pos + (toRead - copiedTotal);
+        if (zsInitialized && pos < streamPos) {
+            inflateReset(&zs);
+            compressedRead = 0;
+            streamPos = 0;
+            zs.avail_in = 0;
+            zs.next_in = nullptr;
+            window.clear();
+            windowStart = 0;
+        }
+        if (!zsInitialized) {
+            memset(&zs, 0, sizeof(zs));
+            if (inflateInit2(&zs, -MAX_WBITS) != Z_OK) {
+                return copiedTotal;
+            }
+            zsInitialized = true;
+            inBuf.resize(131072);
+            outChunk.resize(131072);
+        }
+
+        while (streamPos < targetEnd) {
+            if (zs.avail_in == 0) {
+                uint64_t compRem = entry->compressedSize - compressedRead;
+                if (compRem == 0) break;
+                size_t chunkIn = static_cast<size_t>(std::min<uint64_t>(compRem, inBuf.size()));
+                {
+                    std::lock_guard<std::mutex> lock(session->ioMutex);
+                    if (!preadExact(session->fd, inBuf.data(), chunkIn, entry->dataOffset + compressedRead)) {
+                        return copiedTotal;
+                    }
+                }
+                compressedRead += chunkIn;
+                zs.next_in = inBuf.data();
+                zs.avail_in = static_cast<uInt>(chunkIn);
+            }
+
+            zs.next_out = outChunk.data();
+            zs.avail_out = static_cast<uInt>(outChunk.size());
+            int zres = inflate(&zs, Z_NO_FLUSH);
+            size_t produced = outChunk.size() - zs.avail_out;
+
+            if (produced > 0) {
+                uint64_t chunkStart = streamPos;
+                uint64_t chunkEnd = streamPos + produced;
+
+                if (chunkStart == headCache.size() && headCache.size() < HEAD_CACHE_BYTES) {
+                    size_t take = static_cast<size_t>(std::min<uint64_t>(
+                        HEAD_CACHE_BYTES - headCache.size(),
+                        produced
+                    ));
+                    headCache.insert(headCache.end(), outChunk.data(), outChunk.data() + take);
+                }
+
+                window.insert(window.end(), outChunk.data(), outChunk.data() + produced);
+                if (window.size() > WINDOW_CACHE_BYTES * 2) {
+                    size_t drop = window.size() - WINDOW_CACHE_BYTES;
+                    window.erase(window.begin(), window.begin() + drop);
+                    windowStart += drop;
+                }
+
+                if (chunkEnd > pos && chunkStart < targetEnd) {
+                    uint64_t copyStart = std::max(chunkStart, pos);
+                    uint64_t copyEnd = std::min(chunkEnd, targetEnd);
+                    size_t n = static_cast<size_t>(copyEnd - copyStart);
+                    memcpy(dst + copiedTotal, outChunk.data() + (copyStart - chunkStart), n);
+                    copiedTotal += n;
+                    pos += n;
+                }
+
+                streamPos = chunkEnd;
+            }
+
+            if (zres == Z_STREAM_END) {
+                break;
+            }
+            if (zres != Z_OK && zres != Z_BUF_ERROR) {
+                break;
+            }
+        }
+
+        return copiedTotal;
+    }
+
+private:
+    static constexpr size_t HEAD_CACHE_BYTES = 262144;
+    static constexpr size_t WINDOW_CACHE_BYTES = 262144;
+
+    std::shared_ptr<ZipSession> session;
+    ZipEntryInfo* entry = nullptr;
+    uint64_t pos = 0;
+
+    z_stream zs{};
+    bool zsInitialized = false;
+    uint64_t compressedRead = 0;
+    uint64_t streamPos = 0;
+    std::vector<uint8_t> inBuf;
+    std::vector<uint8_t> outChunk;
+    std::vector<uint8_t> headCache;
+    std::vector<uint8_t> window;
+    uint64_t windowStart = 0;
+};
+
+static std::mutex g_zip_mutex;
+static std::unordered_map<std::string, std::shared_ptr<ZipSession>> g_zip_sessions;
+static std::unordered_set<void*> g_zip_handles;
+
+struct ScopedZipSession {
+    std::string prefix;
+
+    ScopedZipSession(std::string p, std::shared_ptr<ZipSession> s) : prefix(std::move(p)) {
+        std::lock_guard<std::mutex> lock(g_zip_mutex);
+        g_zip_sessions[prefix] = std::move(s);
+    }
+
+    ~ScopedZipSession() {
+        std::lock_guard<std::mutex> lock(g_zip_mutex);
+        g_zip_sessions.erase(prefix);
+    }
+};
+
+ZipFileHandle* tryOpenZipVirtualFile(const char* path) {
+    std::string p(path);
+    std::shared_ptr<ZipSession> session;
+    std::string relPath;
+    {
+        std::lock_guard<std::mutex> lock(g_zip_mutex);
+        for (const auto& kv : g_zip_sessions) {
+            if (p.rfind(kv.first, 0) == 0) {
+                session = kv.second;
+                relPath = p.substr(kv.first.size());
+                break;
+            }
+        }
+    }
+    if (!session) return nullptr;
+    ZipEntryInfo* entry = session->findEntry(relPath);
+    if (!entry) return nullptr;
+
+    auto* handle = new ZipFileHandle(std::move(session), entry);
+    std::lock_guard<std::mutex> lock(g_zip_mutex);
+    g_zip_handles.insert(static_cast<void*>(handle));
+    return handle;
+}
+
+bool isZipVirtualHandle(void* fileHandle) {
+    if (!fileHandle) return false;
+    std::lock_guard<std::mutex> lock(g_zip_mutex);
+    return g_zip_handles.find(fileHandle) != g_zip_handles.end();
+}
+
 struct CdReaderTrackHandle {
     bool isChd = false;
     void* defaultHandle = nullptr;
@@ -36,6 +512,9 @@ void* vfsFileOpen(const char* path) {
     if (!path || *path == '\0') {
         return nullptr;
     }
+    if (auto* zipHandle = tryOpenZipVirtualFile(path)) {
+        return static_cast<void*>(zipHandle);
+    }
     return static_cast<void*>(
         filestream_open(path, RETRO_VFS_FILE_ACCESS_READ, RETRO_VFS_FILE_ACCESS_HINT_NONE)
     );
@@ -43,6 +522,10 @@ void* vfsFileOpen(const char* path) {
 
 void vfsFileSeek(void* fileHandle, int64_t offset, int origin) {
     if (!fileHandle) {
+        return;
+    }
+    if (isZipVirtualHandle(fileHandle)) {
+        static_cast<ZipFileHandle*>(fileHandle)->seek(offset, origin);
         return;
     }
     int seekPos = RETRO_VFS_SEEK_POSITION_START;
@@ -55,12 +538,19 @@ void vfsFileSeek(void* fileHandle, int64_t offset, int origin) {
 }
 
 int64_t vfsFileTell(void* fileHandle) {
-    return fileHandle ? filestream_tell(static_cast<RFILE*>(fileHandle)) : 0;
+    if (!fileHandle) return 0;
+    if (isZipVirtualHandle(fileHandle)) {
+        return static_cast<ZipFileHandle*>(fileHandle)->tell();
+    }
+    return filestream_tell(static_cast<RFILE*>(fileHandle));
 }
 
 size_t vfsFileRead(void* fileHandle, void* buffer, size_t requestedBytes) {
     if (!fileHandle || !buffer || requestedBytes == 0) {
         return 0;
+    }
+    if (isZipVirtualHandle(fileHandle)) {
+        return static_cast<ZipFileHandle*>(fileHandle)->read(buffer, requestedBytes);
     }
     int64_t bytesRead = filestream_read(
         static_cast<RFILE*>(fileHandle),
@@ -71,9 +561,17 @@ size_t vfsFileRead(void* fileHandle, void* buffer, size_t requestedBytes) {
 }
 
 void vfsFileClose(void* fileHandle) {
-    if (fileHandle) {
-        filestream_close(static_cast<RFILE*>(fileHandle));
+    if (!fileHandle) return;
+    {
+        std::lock_guard<std::mutex> lock(g_zip_mutex);
+        auto it = g_zip_handles.find(fileHandle);
+        if (it != g_zip_handles.end()) {
+            g_zip_handles.erase(it);
+            delete static_cast<ZipFileHandle*>(fileHandle);
+            return;
+        }
     }
+    filestream_close(static_cast<RFILE*>(fileHandle));
 }
 
 cdfs_track_t* openChdTrack(const char* path, uint32_t track) {
@@ -423,7 +921,23 @@ std::string RetroAchievementsManager::generateHashFromFd(uint32_t consoleId, int
         baseName = "rom";
     }
 
-    const std::string virtualPath = "/virtual/ra/" + std::to_string(uniqueId) + "/" + baseName;
+    const std::string virtualRoot = "/virtual/ra/" + std::to_string(uniqueId) + "/";
+    const std::string virtualPath = virtualRoot + baseName;
+
+    uint8_t magic[4]{};
+    const bool isZipArchive =
+        preadExact(dupFd, magic, sizeof(magic), 0) &&
+        magic[0] == 0x50 && magic[1] == 0x4B && magic[2] == 0x03 && magic[3] == 0x04;
+    if (isZipArchive && (endsWithIgnoreCase(baseName, ".cue") || endsWithIgnoreCase(baseName, ".gdi"))) {
+        auto zipSession = parseZipSession(dupFd);
+        if (!zipSession) {
+            close(dupFd);
+            return "";
+        }
+        ScopedZipSession scopedZip(virtualRoot, std::move(zipSession));
+        return generateHash(consoleId, virtualPath);
+    }
+
     ScopedTempVfsFile tempFile(virtualPath, dupFd);
     return generateHash(consoleId, tempFile.path);
 }

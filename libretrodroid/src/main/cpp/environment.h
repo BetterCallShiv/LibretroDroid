@@ -108,6 +108,9 @@ public:
 
     const std::vector<std::vector<struct Controller>> &getControllers() const;
 
+    const std::string& getSavesDirectory() const { return savesDirectory; }
+    const std::string& getSystemDirectory() const { return systemDirectory; }
+
     const struct retro_memory_map* getMemoryMap() const {
         return hasMemoryMap ? &memoryMap : nullptr;
     }
