@@ -38,6 +38,10 @@ FramebufferRenderer::FramebufferRenderer(
 }
 
 void FramebufferRenderer::onNewFrame(const void *data, unsigned width, unsigned height, size_t pitch) {
+    if (data != nullptr && width > 0 && height > 0) {
+        updateRenderedResolution(width, height);
+    }
+
     Renderer::onNewFrame(data, width, height, pitch);
 
     if (isDirty) {
@@ -58,6 +62,11 @@ void FramebufferRenderer::initializeBuffers() {
         depth,
         stencil
     );
+
+    glBindFramebuffer(GL_FRAMEBUFFER, framebuffer->framebuffer);
+    glClearColor(0.0F, 0.0F, 0.0F, 1.0F);
+    glClear(GL_COLOR_BUFFER_BIT | (depth ? GL_DEPTH_BUFFER_BIT : 0));
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
 }
 
 uintptr_t FramebufferRenderer::getTexture() {

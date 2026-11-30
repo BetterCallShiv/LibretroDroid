@@ -174,6 +174,7 @@ void Video::renderFrame() {
         );
 
         glUseProgram(shader.gProgram);
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
 
         auto vertices = isLastPass ? videoLayout.getForegroundVertices() : videoLayout.getFramebufferVertices();
         glVertexAttribPointer(shader.gvPositionHandle, 2, GL_FLOAT, GL_FALSE, 0, vertices.data());

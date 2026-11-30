@@ -24,6 +24,14 @@ SincResampler::SincResampler(const int taps)
     : halfTaps(taps / 2) { }
 
 void SincResampler::resample(const int16_t *source, int32_t inputFrames, int16_t *sink, int32_t sinkFrames) {
+    if (sinkFrames <= 0) {
+        return;
+    }
+    if (inputFrames <= 0) {
+        std::fill_n(sink, sinkFrames * 2, 0);
+        return;
+    }
+
     double outputTime = 0;
     double outputTimeStep = 1.0f / sinkFrames;
 

@@ -151,6 +151,17 @@ bool Environment::environment_handle_set_controller_info(const struct retro_cont
 }
 
 bool Environment::environment_handle_set_hw_render(struct retro_hw_render_callback* hw_render_callback) {
+    if (hw_render_callback->context_type == RETRO_HW_CONTEXT_NONE ||
+        hw_render_callback->context_type == RETRO_HW_CONTEXT_DUMMY) {
+        useHWAcceleration = false;
+        useDepth = false;
+        useStencil = false;
+        bottomLeftOrigin = false;
+        hw_context_destroy = nullptr;
+        hw_context_reset = nullptr;
+        return true;
+    }
+
     useHWAcceleration = true;
     useDepth = hw_render_callback->depth;
     useStencil = hw_render_callback->stencil;

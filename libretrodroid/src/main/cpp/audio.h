@@ -19,6 +19,7 @@
 #define LIBRETRODROID_AUDIO_H
 
 #include <array>
+#include <atomic>
 #include <unistd.h>
 #include <oboe/Oboe.h>
 #include <oboe/FifoBuffer.h>
@@ -73,6 +74,7 @@ private:
     LinearResampler resampler;
     std::unique_ptr<oboe::FifoBuffer> fifoBuffer = nullptr;
     std::unique_ptr<int16_t[]> temporaryAudioBuffer = nullptr;
+    int32_t temporaryAudioBufferSize = 0;
 
     oboe::ManagedStream stream = nullptr;
     std::unique_ptr<oboe::LatencyTuner> latencyTuner = nullptr;
@@ -86,7 +88,7 @@ private:
     double framesToSubmit = 0.0;
     double errorIntegral = 0.0;
 
-    double playbackSpeed = 1.0;
+    std::atomic<double> playbackSpeed { 1.0 };
 
     std::unique_ptr<AudioLatencySettings> audioLatencySettings;
 };

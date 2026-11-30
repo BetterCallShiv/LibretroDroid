@@ -18,7 +18,9 @@
 #include "log.h"
 
 #include "audio.h"
+#include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <memory>
 
 namespace libretrodroid {
@@ -47,14 +49,20 @@ bool Audio::initializeStream() {
     if (audioLatencySettings->useLowLatencyStream) {
         builder.setPerformanceMode(oboe::PerformanceMode::LowLatency);
     } else {
-        builder.setFramesPerCallback(audioBufferSize / 10);
+        int32_t defaultOutputRate = oboe::DefaultStreamValues::SampleRate > 0
+            ? oboe::DefaultStreamValues::SampleRate
+            : 48000;
+        double maxLatency = computeMaximumLatency();
+        int32_t outputCallbackFrames = roundToEven(defaultOutputRate / (500.0 / maxLatency)) / 10;
+        builder.setFramesPerCallback(std::max(outputCallbackFrames, 64));
     }
 
     oboe::Result result = builder.openManagedStream(stream);
     if (result == oboe::Result::OK) {
         baseConversionFactor = (double) inputSampleRate / stream->getSampleRate();
         fifoBuffer = std::make_unique<oboe::FifoBuffer>(2, audioBufferSize);
-        temporaryAudioBuffer = std::unique_ptr<int16_t[]>(new int16_t[audioBufferSize]);
+        temporaryAudioBufferSize = std::max(audioBufferSize * 8, 65536);
+        temporaryAudioBuffer = std::unique_ptr<int16_t[]>(new int16_t[temporaryAudioBufferSize]);
         latencyTuner = std::make_unique<oboe::LatencyTuner>(*stream);
         return true;
     } else {
@@ -102,12 +110,23 @@ void Audio::write(const int16_t *data, size_t frames) {
 }
 
 void Audio::setPlaybackSpeed(const double newPlaybackSpeed) {
-    playbackSpeed = newPlaybackSpeed;
+    playbackSpeed.store(newPlaybackSpeed, std::memory_order_relaxed);
 }
 
 oboe::DataCallbackResult Audio::onAudioReady(oboe::AudioStream *oboeStream, void *audioData, int32_t numFrames) {
+    if (numFrames <= 0) {
+        return oboe::DataCallbackResult::Continue;
+    }
+
+    auto outputArray = reinterpret_cast<int16_t *>(audioData);
+    if (!fifoBuffer || !temporaryAudioBuffer || temporaryAudioBufferSize < 2) {
+        std::memset(outputArray, 0, static_cast<size_t>(numFrames) * 2 * sizeof(int16_t));
+        return oboe::DataCallbackResult::Continue;
+    }
+
     double dynamicBufferFactor = computeDynamicBufferConversionFactor(0.001 * numFrames);
-    double finalConversionFactor = baseConversionFactor * dynamicBufferFactor * playbackSpeed;
+    double currentSpeed = playbackSpeed.load(std::memory_order_relaxed);
+    double finalConversionFactor = baseConversionFactor * dynamicBufferFactor * currentSpeed;
 
     // When using low-latency stream, numFrames is very low (~100) and the dynamic buffer scaling doesn't work with rounding.
     // By keeping track of the "fractional" frames we can keep the error smaller.
@@ -115,10 +134,14 @@ oboe::DataCallbackResult Audio::onAudioReady(oboe::AudioStream *oboeStream, void
     int32_t currentFramesToSubmit = std::round(framesToSubmit);
     framesToSubmit -= currentFramesToSubmit;
 
-    fifoBuffer->readNow(temporaryAudioBuffer.get(), currentFramesToSubmit * 2);
-
-    auto outputArray = reinterpret_cast<int16_t *>(audioData);
-    resampler.resample(temporaryAudioBuffer.get(), currentFramesToSubmit, outputArray, numFrames);
+    int32_t maxTempFrames = temporaryAudioBufferSize / 2;
+    int32_t framesToRead = std::clamp(currentFramesToSubmit, 0, maxTempFrames);
+    if (framesToRead <= 0) {
+        std::memset(outputArray, 0, static_cast<size_t>(numFrames) * 2 * sizeof(int16_t));
+    } else {
+        fifoBuffer->readNow(temporaryAudioBuffer.get(), framesToRead * 2);
+        resampler.resample(temporaryAudioBuffer.get(), framesToRead, outputArray, numFrames);
+    }
 
     latencyTuner->tune();
 
