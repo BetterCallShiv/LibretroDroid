@@ -178,4 +178,24 @@ public class LibretroDroid {
         int statusCode,
         String responseBody
     );
+
+    public static native SevenZipEntryInfo[] listSevenZipEntries(int fd);
+
+    public static native byte[] readSevenZipEntryHead(
+        int fd,
+        String entryName,
+        int maxBytes
+    );
+
+    public static native boolean extractSevenZipEntry(
+        int fd,
+        String entryName,
+        String destFilePath
+    );
+
+    public static native String[] extractSevenZipAll(
+        int fd,
+        String destDirPath,
+        String[] ignoredEntries
+    );
 }

@@ -43,6 +43,7 @@
 #include "renderers/es2/imagerendereres2.h"
 #include "renderers/es3/imagerendereres3.h"
 #include "retroachievements.h"
+#include "sevenzip.h"
 #include "utils/jnistring.h"
 
 namespace libretrodroid {
@@ -703,6 +704,184 @@ JNIEXPORT void JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_loginRetro
     std::string username = JniString(env, jUsername).stdString();
     std::string credential = JniString(env, jPasswordOrToken).stdString();
     RetroAchievementsManager::getInstance().login(username, credential, (bool) jIsPassword);
+}
+
+static jstring newJniStringUtf8(JNIEnv* env, const std::string& utf8) {
+    std::vector<jchar> utf16;
+    utf16.reserve(utf8.size());
+    size_t i = 0;
+    while (i < utf8.size()) {
+        uint8_t b0 = static_cast<uint8_t>(utf8[i]);
+        uint32_t cp = 0xFFFDu;
+        if (b0 < 0x80u) {
+            cp = b0;
+            i += 1;
+        } else if ((b0 & 0xE0u) == 0xC0u && i + 1 < utf8.size()) {
+            cp = ((b0 & 0x1Fu) << 6) | (static_cast<uint8_t>(utf8[i + 1]) & 0x3Fu);
+            i += 2;
+        } else if ((b0 & 0xF0u) == 0xE0u && i + 2 < utf8.size()) {
+            cp = ((b0 & 0x0Fu) << 12) |
+                ((static_cast<uint8_t>(utf8[i + 1]) & 0x3Fu) << 6) |
+                (static_cast<uint8_t>(utf8[i + 2]) & 0x3Fu);
+            i += 3;
+        } else if ((b0 & 0xF8u) == 0xF0u && i + 3 < utf8.size()) {
+            cp = ((b0 & 0x07u) << 18) |
+                ((static_cast<uint8_t>(utf8[i + 1]) & 0x3Fu) << 12) |
+                ((static_cast<uint8_t>(utf8[i + 2]) & 0x3Fu) << 6) |
+                (static_cast<uint8_t>(utf8[i + 3]) & 0x3Fu);
+            i += 4;
+        } else {
+            i += 1;
+        }
+
+        if (cp <= 0xFFFFu) {
+            utf16.push_back(static_cast<jchar>(cp));
+        } else {
+            cp -= 0x10000u;
+            utf16.push_back(static_cast<jchar>(0xD800u + (cp >> 10)));
+            utf16.push_back(static_cast<jchar>(0xDC00u + (cp & 0x3FFu)));
+        }
+    }
+    return env->NewString(utf16.data(), static_cast<jsize>(utf16.size()));
+}
+
+JNIEXPORT jobjectArray JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_listSevenZipEntries(
+    JNIEnv* env,
+    jclass obj,
+    jint jFd
+) {
+    std::vector<SevenZipEntryInfo> entries;
+    std::string error;
+    if (!SevenZipReader::listEntries((int) jFd, entries, error)) {
+        LOGE("listSevenZipEntries failed: %s", error.c_str());
+        return nullptr;
+    }
+
+    jclass entryClass = env->FindClass("com/swordfish/libretrodroid/SevenZipEntryInfo");
+    if (!entryClass) return nullptr;
+    jmethodID ctor = env->GetMethodID(entryClass, "<init>", "(Ljava/lang/String;JJZ)V");
+    if (!ctor) {
+        env->DeleteLocalRef(entryClass);
+        return nullptr;
+    }
+    jobjectArray result = env->NewObjectArray((jsize) entries.size(), entryClass, nullptr);
+    if (!result) {
+        env->DeleteLocalRef(entryClass);
+        return nullptr;
+    }
+    for (size_t i = 0; i < entries.size(); ++i) {
+        jstring jName = newJniStringUtf8(env, entries[i].name);
+        jobject jEntry = env->NewObject(
+            entryClass,
+            ctor,
+            jName,
+            (jlong) entries[i].size,
+            (jlong) entries[i].crc,
+            (jboolean) (entries[i].isDirectory ? JNI_TRUE : JNI_FALSE)
+        );
+        if (jEntry != nullptr) {
+            env->SetObjectArrayElement(result, (jsize) i, jEntry);
+            env->DeleteLocalRef(jEntry);
+        }
+        if (jName != nullptr) {
+            env->DeleteLocalRef(jName);
+        }
+    }
+    env->DeleteLocalRef(entryClass);
+    return result;
+}
+
+JNIEXPORT jbyteArray JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_readSevenZipEntryHead(
+    JNIEnv* env,
+    jclass obj,
+    jint jFd,
+    jstring jEntryName,
+    jint jMaxBytes
+) {
+    if (!jEntryName || jMaxBytes <= 0) {
+        return nullptr;
+    }
+    std::string entryName = JniString(env, jEntryName).stdString();
+    std::vector<uint8_t> bytes;
+    std::string error;
+    if (!SevenZipReader::readEntryHead((int) jFd, entryName, (size_t) jMaxBytes, bytes, error)) {
+        LOGE("readSevenZipEntryHead failed (%s): %s", entryName.c_str(), error.c_str());
+        return nullptr;
+    }
+    jbyteArray result = env->NewByteArray((jsize) bytes.size());
+    if (!bytes.empty()) {
+        env->SetByteArrayRegion(result, 0, (jsize) bytes.size(), reinterpret_cast<const jbyte*>(bytes.data()));
+    }
+    return result;
+}
+
+JNIEXPORT jboolean JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_extractSevenZipEntry(
+    JNIEnv* env,
+    jclass obj,
+    jint jFd,
+    jstring jEntryName,
+    jstring jDestFilePath
+) {
+    if (!jEntryName || !jDestFilePath) {
+        return JNI_FALSE;
+    }
+    std::string entryName = JniString(env, jEntryName).stdString();
+    std::string destPath = JniString(env, jDestFilePath).stdString();
+    std::string error;
+    if (!SevenZipReader::extractEntry((int) jFd, entryName, destPath, error)) {
+        LOGE("extractSevenZipEntry failed (%s -> %s): %s", entryName.c_str(), destPath.c_str(), error.c_str());
+        return JNI_FALSE;
+    }
+    return JNI_TRUE;
+}
+
+JNIEXPORT jobjectArray JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_extractSevenZipAll(
+    JNIEnv* env,
+    jclass obj,
+    jint jFd,
+    jstring jDestDirPath,
+    jobjectArray jIgnoredEntries
+) {
+    if (!jDestDirPath) {
+        return nullptr;
+    }
+    std::string destDir = JniString(env, jDestDirPath).stdString();
+    std::vector<std::string> ignoredEntries;
+    if (jIgnoredEntries != nullptr) {
+        jsize count = env->GetArrayLength(jIgnoredEntries);
+        ignoredEntries.reserve((size_t) count);
+        for (jsize i = 0; i < count; ++i) {
+            auto jItem = (jstring) env->GetObjectArrayElement(jIgnoredEntries, i);
+            if (jItem != nullptr) {
+                ignoredEntries.push_back(JniString(env, jItem).stdString());
+                env->DeleteLocalRef(jItem);
+            }
+        }
+    }
+
+    std::vector<std::string> extractedPaths;
+    std::string error;
+    if (!SevenZipReader::extractAll((int) jFd, destDir, ignoredEntries, extractedPaths, error)) {
+        LOGE("extractSevenZipAll failed (%s): %s", destDir.c_str(), error.c_str());
+        return nullptr;
+    }
+
+    jclass stringClass = env->FindClass("java/lang/String");
+    if (!stringClass) return nullptr;
+    jobjectArray result = env->NewObjectArray((jsize) extractedPaths.size(), stringClass, nullptr);
+    if (!result) {
+        env->DeleteLocalRef(stringClass);
+        return nullptr;
+    }
+    for (size_t i = 0; i < extractedPaths.size(); ++i) {
+        jstring jRel = newJniStringUtf8(env, extractedPaths[i]);
+        if (jRel != nullptr) {
+            env->SetObjectArrayElement(result, (jsize) i, jRel);
+            env->DeleteLocalRef(jRel);
+        }
+    }
+    env->DeleteLocalRef(stringClass);
+    return result;
 }
 
 }

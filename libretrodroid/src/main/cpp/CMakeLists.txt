@@ -18,6 +18,19 @@ include_directories("rcheevos/include")
 include_directories("rcheevos/src")
 
 set (LIBRETRO_COMMON
+        libretro/deps/lzma/7zAlloc.c
+        libretro/deps/lzma/7zArcIn.c
+        libretro/deps/lzma/7zBuf.c
+        libretro/deps/lzma/7zCrc.c
+        libretro/deps/lzma/7zCrcOpt.c
+        libretro/deps/lzma/7zDec.c
+        libretro/deps/lzma/7zStream.c
+        libretro/deps/lzma/Bcj2.c
+        libretro/deps/lzma/Bra.c
+        libretro/deps/lzma/Bra86.c
+        libretro/deps/lzma/CpuArch.c
+        libretro/deps/lzma/Delta.c
+        libretro/deps/lzma/Lzma2Dec.c
         libretro/deps/lzma/LzmaDec.c
         libretro/libretro-common/vfs/vfs_implementation.c
         libretro/libretro-common/string/stdstring.c
@@ -120,6 +133,8 @@ add_library(libretrodroid SHARED
         microphone/microphoneinterface.cpp
         retroachievements.h
         retroachievements.cpp
+        sevenzip.h
+        sevenzip.cpp
         ${LIBRETRO_COMMON}
         ${RCHEEVOS_SRC}
 )
