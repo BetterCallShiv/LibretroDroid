@@ -68,11 +68,15 @@ public:
     void setCheat(unsigned index, bool enabled, const std::string& code);
     void resetCheat();
 
+    bool canSerializeState();
     std::pair<int8_t*, size_t> serializeState();
     bool unserializeState(int8_t *data, size_t size);
 
     std::pair<int8_t *, size_t> serializeSRAM();
     jboolean unserializeSRAM(int8_t *data, size_t size);
+
+    std::pair<int8_t *, size_t> serializeRTC();
+    jboolean unserializeRTC(int8_t *data, size_t size);
 
     void onSurfaceCreated();
     void onSurfaceChanged(unsigned int width, unsigned int height);
@@ -109,6 +113,8 @@ public:
 
     void refreshAspectRatio();
     float getAspectRatio();
+    float getDisplayAspectRatio();
+    std::array<float, 4> getRenderedViewportBounds();
 
     void* getCoreMemoryData(unsigned id);
     size_t getCoreMemorySize(unsigned id);
@@ -134,6 +140,8 @@ public:
 
     void setAudioEnabled(bool enabled);
 
+    void updateRefreshRate(float refreshRate);
+
     void setShaderConfig(ShaderManager::Config shaderConfig);
 
     void setViewportAlignment(unsigned int viewportAlignment);
@@ -147,6 +155,8 @@ public:
     uintptr_t handleGetCurrentFrameBuffer();
 
 private:
+    std::pair<int8_t *, size_t> serializeMemory(unsigned id);
+    jboolean unserializeMemory(unsigned id, int8_t *data, size_t size);
     void updateAudioSampleRateMultiplier();
     void queueSingleAudioSample(int16_t left, int16_t right);
     void flushSingleAudioSamples();

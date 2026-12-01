@@ -48,6 +48,9 @@ public:
     std::array<float, 12>& getTextureCoordinates() { return textureCoordinates; }
     std::array<float, 4>& getRelativeForegroundBounds() { return relativeForegroundBounds; }
 
+    float getDisplayAspectRatio() const;
+    std::array<float, 4> getRenderedViewportBounds() const;
+
     int getScreenWidth() { return screenWidth; }
 
     int getScreenHeight() { return screenHeight; }

@@ -23,17 +23,32 @@
 namespace libretrodroid {
 
 unsigned FPSSync::advanceFrames() {
-    if (useVSync) return 1;
-
     auto now = std::chrono::steady_clock::now();
     if (lastUpdate == MIN_TIME) {
         start();
         lastUpdate = now;
+        emaFramePeriod = frameDuration;
         return 1;
     }
 
     double elapsed = std::chrono::duration<double>(now - lastUpdate).count();
     lastUpdate = now;
+
+    if (useVSync) {
+        if (elapsed > 0.001 && elapsed < frameDuration * 2.5) {
+            emaFramePeriod = emaFramePeriod * 0.85 + elapsed * 0.15;
+        }
+        if (emaFramePeriod >= frameDuration * 0.84) {
+            return 1;
+        }
+        useVSync = false;
+        timingChanged = true;
+        accumulatedSeconds = std::min(std::max(0.0, elapsed), frameDuration * 2.0);
+        unsigned frames = static_cast<unsigned>(std::floor(accumulatedSeconds / frameDuration));
+        accumulatedSeconds -= static_cast<double>(frames) * frameDuration;
+        return frames;
+    }
+
     accumulatedSeconds = std::min(accumulatedSeconds + std::max(0.0, elapsed), frameDuration * 2.0);
 
     unsigned frames = static_cast<unsigned>(std::floor(accumulatedSeconds / frameDuration));
@@ -58,6 +73,14 @@ void FPSSync::start() {
 void FPSSync::reset() {
     lastUpdate = MIN_TIME;
     accumulatedSeconds = 0.0;
+    emaFramePeriod = frameDuration;
+    timingChanged = false;
+}
+
+bool FPSSync::consumeTimingChanged() {
+    bool changed = timingChanged;
+    timingChanged = false;
+    return changed;
 }
 
 double FPSSync::getTimeStretchFactor() {

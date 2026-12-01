@@ -21,8 +21,13 @@ import android.app.ActivityManager
 import android.content.Context
 import android.graphics.PointF
 import android.graphics.RectF
+import android.hardware.display.DisplayManager
 import android.opengl.GLSurfaceView
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
+import android.view.Display
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -37,6 +42,9 @@ import com.swordfish.libretrodroid.gamepad.GamepadsManager
 import kotlinx.coroutines.GlobalScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import java.util.Locale
 import java.util.concurrent.CountDownLatch
@@ -81,8 +89,12 @@ class GLRetroView(
     private val retroGLIssuesErrors = MutableSharedFlow<Int>(1)
 
     private val rumbleEventsSubject = MutableSharedFlow<RumbleEvent>()
+    private val gameAspectRatioFlow = MutableStateFlow<Float?>(null)
 
     private var lifecycle: Lifecycle? = null
+    private var lastReportedRefreshRate: Float = 60f
+    private var displayManager: DisplayManager? = null
+    private var displayListener: DisplayManager.DisplayListener? = null
 
     init {
         openGLESVersion = getGLESVersion(context)
@@ -95,6 +107,8 @@ class GLRetroView(
     @OnLifecycleEvent(Lifecycle.Event.ON_CREATE)
     fun onCreate(lifecycleOwner: LifecycleOwner) = catchExceptions {
         lifecycle = lifecycleOwner.lifecycle
+        val initialRefreshRate = getDefaultRefreshRate()
+        lastReportedRefreshRate = initialRefreshRate
         LibretroDroid.create(
             openGLESVersion,
             data.coreFilePath,
@@ -102,7 +116,7 @@ class GLRetroView(
             data.savesDirectory,
             data.variables,
             buildShader(data.shader),
-            getDefaultRefreshRate(),
+            initialRefreshRate,
             data.preferLowLatencyAudio,
             data.gameVirtualFiles.isNotEmpty(),
             data.enableMicrophone,
@@ -116,14 +130,71 @@ class GLRetroView(
 
     @OnLifecycleEvent(Lifecycle.Event.ON_DESTROY)
     fun onDestroy() = catchExceptions {
+        unregisterDisplayListener()
         LibretroDroid.destroy()
         lifecycle = null
     }
 
     private fun getDeviceLanguage() = Locale.getDefault().language
 
+    @Suppress("DEPRECATION")
     private fun getDefaultRefreshRate(): Float {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            runCatching { context.display?.refreshRate }
+                .getOrNull()
+                ?.takeIf { it > 0f }
+                ?.let { return it }
+        }
+        val dm = context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+        dm?.getDisplay(Display.DEFAULT_DISPLAY)
+            ?.refreshRate
+            ?.takeIf { it > 0f }
+            ?.let { return it }
         return (context.getSystemService(Context.WINDOW_SERVICE) as WindowManager).defaultDisplay.refreshRate
+    }
+
+    private fun registerDisplayListener() {
+        if (displayListener != null) return
+        val dm = context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager ?: return
+        val listener = object : DisplayManager.DisplayListener {
+            override fun onDisplayAdded(displayId: Int) = Unit
+            override fun onDisplayRemoved(displayId: Int) = Unit
+            override fun onDisplayChanged(displayId: Int) {
+                if (displayId == currentDisplayId()) {
+                    val updatedRate = dm.getDisplay(displayId)?.refreshRate
+                    syncRefreshRateIfChanged(updatedRate)
+                }
+            }
+        }
+        dm.registerDisplayListener(listener, Handler(Looper.getMainLooper()))
+        displayManager = dm
+        displayListener = listener
+    }
+
+    private fun unregisterDisplayListener() {
+        displayListener?.let { listener ->
+            displayManager?.unregisterDisplayListener(listener)
+        }
+        displayListener = null
+        displayManager = null
+    }
+
+    private fun currentDisplayId(): Int {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            runCatching { context.display?.displayId }
+                .getOrNull()
+                ?.let { return it }
+        }
+        @Suppress("DEPRECATION")
+        return (context.getSystemService(Context.WINDOW_SERVICE) as WindowManager).defaultDisplay.displayId
+    }
+
+    private fun syncRefreshRateIfChanged(reportedRefreshRate: Float? = null) {
+        val currentRefreshRate = reportedRefreshRate?.takeIf { it > 0f } ?: getDefaultRefreshRate()
+        if (currentRefreshRate > 0f && kotlin.math.abs(currentRefreshRate - lastReportedRefreshRate) > 0.5f) {
+            lastReportedRefreshRate = currentRefreshRate
+            LibretroDroid.updateRefreshRate(currentRefreshRate)
+        }
     }
 
     fun sendKeyEvent(action: Int, keyCode: Int, port: Int = 0) {
@@ -162,6 +233,12 @@ class GLRetroView(
         return PointF(x, y)
     }
 
+    fun canSerializeState(useEmulationThread: Boolean = true): Boolean {
+        return runOnEmulationThread(useEmulationThread) {
+            LibretroDroid.canSerializeState()
+        }
+    }
+
     fun serializeState(useEmulationThread: Boolean = true): ByteArray {
         return runOnEmulationThread(useEmulationThread) {
             LibretroDroid.serializeState()
@@ -192,6 +269,18 @@ class GLRetroView(
         }
     }
 
+    fun serializeRTC(useEmulationThread: Boolean = true): ByteArray {
+        return runOnEmulationThread(useEmulationThread) {
+            LibretroDroid.serializeRTC()
+        }
+    }
+
+    fun unserializeRTC(data: ByteArray, useEmulationThread: Boolean = true): Boolean {
+        return runOnEmulationThread(useEmulationThread) {
+            LibretroDroid.unserializeRTC(data)
+        }
+    }
+
     fun reset(useEmulationThread: Boolean = true) = runOnEmulationThread(useEmulationThread) {
         LibretroDroid.reset()
     }
@@ -206,6 +295,21 @@ class GLRetroView(
 
     fun getRumbleEvents(): Flow<RumbleEvent> {
         return rumbleEventsSubject
+    }
+
+    fun getGameAspectRatio(): StateFlow<Float?> {
+        return gameAspectRatioFlow.asStateFlow()
+    }
+
+    fun getRenderedViewport(useEmulationThread: Boolean = true): RectF {
+        val bounds = runOnEmulationThread(useEmulationThread) {
+            LibretroDroid.getRenderedViewport()
+        }
+        return if (bounds != null && bounds.size == 4 && bounds[2] > bounds[0] && bounds[3] > bounds[1]) {
+            RectF(bounds[0], bounds[1], bounds[2], bounds[3])
+        } else {
+            RectF(viewport)
+        }
     }
 
     fun getControllers(): Array<Array<Controller>> {
@@ -272,27 +376,25 @@ class GLRetroView(
     override fun onGenericMotionEvent(event: MotionEvent?): Boolean {
         val port = (event?.device?.controllerNumber ?: 0) - 1
         if (port >= 0) {
-            when (event?.source) {
-                InputDevice.SOURCE_JOYSTICK -> {
-                    sendMotionEvent(
-                        MOTION_SOURCE_DPAD,
-                        event.getAxisValue(MotionEvent.AXIS_HAT_X),
-                        event.getAxisValue(MotionEvent.AXIS_HAT_Y),
-                        port
-                    )
-                    sendMotionEvent(
-                        MOTION_SOURCE_ANALOG_LEFT,
-                        event.getAxisValue(MotionEvent.AXIS_X),
-                        event.getAxisValue(MotionEvent.AXIS_Y),
-                        port
-                    )
-                    sendMotionEvent(
-                        MOTION_SOURCE_ANALOG_RIGHT,
-                        event.getAxisValue(MotionEvent.AXIS_Z),
-                        event.getAxisValue(MotionEvent.AXIS_RZ),
-                        port
-                    )
-                }
+            if (((event?.source ?: 0) and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK && event != null) {
+                sendMotionEvent(
+                    MOTION_SOURCE_DPAD,
+                    event.getAxisValue(MotionEvent.AXIS_HAT_X),
+                    event.getAxisValue(MotionEvent.AXIS_HAT_Y),
+                    port
+                )
+                sendMotionEvent(
+                    MOTION_SOURCE_ANALOG_LEFT,
+                    event.getAxisValue(MotionEvent.AXIS_X),
+                    event.getAxisValue(MotionEvent.AXIS_Y),
+                    port
+                )
+                sendMotionEvent(
+                    MOTION_SOURCE_ANALOG_RIGHT,
+                    event.getAxisValue(MotionEvent.AXIS_Z),
+                    event.getAxisValue(MotionEvent.AXIS_RZ),
+                    port
+                )
             }
         }
         return super.onGenericMotionEvent(event)
@@ -302,6 +404,8 @@ class GLRetroView(
     private inner class RenderLifecycleObserver : LifecycleObserver {
         @OnLifecycleEvent(Lifecycle.Event.ON_RESUME)
         private fun resume() = catchExceptions {
+            syncRefreshRateIfChanged()
+            registerDisplayListener()
             LibretroDroid.resume()
             onResume()
             isEmulationReady = true
@@ -309,6 +413,7 @@ class GLRetroView(
 
         @OnLifecycleEvent(Lifecycle.Event.ON_PAUSE)
         private fun pause() = catchExceptions {
+            unregisterDisplayListener()
             isEmulationReady = false
             onPause()
             LibretroDroid.pause()
@@ -319,6 +424,7 @@ class GLRetroView(
         override fun onDrawFrame(gl: GL10) = catchExceptions {
             if (isEmulationReady) {
                 LibretroDroid.step(this@GLRetroView)
+                publishDisplayAspectRatio()
                 lifecycle?.coroutineScope?.launch {
                     retroGLEventsSubject.emit(GLRetroEvents.FrameRendered)
                 }
@@ -349,10 +455,16 @@ class GLRetroView(
             data.gameVirtualFiles.isNotEmpty() -> loadGameFromVirtualFiles(data.gameVirtualFiles)
         }
         data.saveRAMState?.let {
-            LibretroDroid.unserializeSRAM(data.saveRAMState)
+            LibretroDroid.unserializeSRAM(it)
             data.saveRAMState = null
         }
+        data.rtcState?.let {
+            LibretroDroid.unserializeRTC(it)
+            data.rtcState = null
+        }
         LibretroDroid.onSurfaceCreated()
+        LibretroDroid.refreshAspectRatio()
+        publishDisplayAspectRatio()
         isGameLoaded = true
 
         KtUtils.runOnUIThread {
@@ -492,9 +604,17 @@ class GLRetroView(
         }
     }
 
+    private fun publishDisplayAspectRatio() {
+        val ratio = LibretroDroid.getDisplayAspectRatio()
+        if (ratio > 0f && gameAspectRatioFlow.value != ratio) {
+            gameAspectRatioFlow.value = ratio
+        }
+    }
+
     private fun refreshAspectRatio() {
         runOnEmulationThread(true) {
             LibretroDroid.refreshAspectRatio()
+            publishDisplayAspectRatio()
         }
     }
 

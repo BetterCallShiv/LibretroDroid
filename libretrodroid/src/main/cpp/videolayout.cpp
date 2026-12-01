@@ -15,6 +15,9 @@
  *     along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+#include <algorithm>
+#include <cmath>
+
 #include "videolayout.h"
 #include "log.h"
 
@@ -256,6 +259,36 @@ void VideoLayout::updateRelativeForegroundBounds() {
         relativeForegroundBounds[2],
         relativeForegroundBounds[3]
     );
+}
+
+float VideoLayout::getDisplayAspectRatio() const {
+    if (aspectRatio <= 0.0F) {
+        return 1.0F;
+    }
+    if (std::abs(std::sin(rotation)) > 0.707F) {
+        return 1.0F / aspectRatio;
+    }
+    return aspectRatio;
+}
+
+std::array<float, 4> VideoLayout::getRenderedViewportBounds() const {
+    float xMin = foregroundVertices[0];
+    float xMax = foregroundVertices[0];
+    float yMin = foregroundVertices[1];
+    float yMax = foregroundVertices[1];
+
+    for (size_t i = 2; i < foregroundVertices.size(); i += 2) {
+        xMin = std::min(xMin, foregroundVertices[i]);
+        xMax = std::max(xMax, foregroundVertices[i]);
+        yMin = std::min(yMin, foregroundVertices[i + 1]);
+        yMax = std::max(yMax, foregroundVertices[i + 1]);
+    }
+
+    float left = std::clamp((xMin + 1.0F) / 2.0F, 0.0F, 1.0F);
+    float top = std::clamp((1.0F - yMax) / 2.0F, 0.0F, 1.0F);
+    float right = std::clamp((xMax + 1.0F) / 2.0F, 0.0F, 1.0F);
+    float bottom = std::clamp((1.0F - yMin) / 2.0F, 0.0F, 1.0F);
+    return { left, top, right, bottom };
 }
 
 }

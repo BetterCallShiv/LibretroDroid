@@ -33,11 +33,13 @@ public:
     unsigned advanceFrames();
     void wait();
     double getTimeStretchFactor();
+    bool consumeTimingChanged();
 
 private:
     double screenRefreshRate;
     double contentRefreshRate;
     bool useVSync;
+    bool timingChanged = false;
     const double FPS_TOLERANCE = 1.5;
 
     const TimePoint MIN_TIME = TimePoint::min();
@@ -46,6 +48,7 @@ private:
     TimePoint lastUpdate = MIN_TIME;
     double frameDuration = 1.0 / 60.0;
     double accumulatedSeconds = 0.0;
+    double emaFramePeriod = 1.0 / 60.0;
 };
 
 }

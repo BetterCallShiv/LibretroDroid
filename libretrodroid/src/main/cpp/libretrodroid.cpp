@@ -174,35 +174,62 @@ bool LibretroDroid::unserializeState(int8_t *data, size_t size) {
     return core->retro_unserialize(data, size);
 }
 
-JNIEXPORT jboolean JNICALL LibretroDroid::unserializeSRAM(int8_t* data, size_t size) {
+jboolean LibretroDroid::unserializeMemory(unsigned id, int8_t* data, size_t size) {
     std::lock_guard<std::mutex> lock(coreLock);
 
-    size_t sramSize = core->retro_get_memory_size(RETRO_MEMORY_SAVE_RAM);
-    void *sramState = core->retro_get_memory_data(RETRO_MEMORY_SAVE_RAM);
-
-    if (sramState == nullptr) {
-        LOGE("Cannot load SRAM: nullptr in retro_get_memory_data");
+    if (!gameLoaded || !core) {
         return false;
     }
 
-    if (size > sramSize) {
-        LOGE("Cannot load SRAM: size mismatch");
+    size_t memSize = core->retro_get_memory_size(id);
+    void* memState = core->retro_get_memory_data(id);
+
+    if (memState == nullptr || memSize == 0) {
         return false;
     }
 
-    memcpy(sramState, data, size);
+    if (size > memSize) {
+        LOGE("Cannot load memory id=%u: size mismatch (%zu > %zu)", id, size, memSize);
+        return false;
+    }
 
+    memcpy(memState, data, size);
     return true;
 }
 
-std::pair<int8_t*, size_t> LibretroDroid::serializeSRAM() {
+std::pair<int8_t*, size_t> LibretroDroid::serializeMemory(unsigned id) {
     std::lock_guard<std::mutex> lock(coreLock);
 
-    size_t size = core->retro_get_memory_size(RETRO_MEMORY_SAVE_RAM);
+    if (!gameLoaded || !core) {
+        return std::pair(nullptr, 0);
+    }
+
+    size_t size = core->retro_get_memory_size(id);
+    void* memState = core->retro_get_memory_data(id);
+    if (size == 0 || memState == nullptr) {
+        return std::pair(nullptr, 0);
+    }
+
     auto* data = new int8_t[size];
-    memcpy(data, (int8_t*) core->retro_get_memory_data(RETRO_MEMORY_SAVE_RAM), size);
+    memcpy(data, (int8_t*) memState, size);
 
     return std::pair(data, size);
+}
+
+JNIEXPORT jboolean JNICALL LibretroDroid::unserializeSRAM(int8_t* data, size_t size) {
+    return unserializeMemory(RETRO_MEMORY_SAVE_RAM, data, size);
+}
+
+std::pair<int8_t*, size_t> LibretroDroid::serializeSRAM() {
+    return serializeMemory(RETRO_MEMORY_SAVE_RAM);
+}
+
+jboolean LibretroDroid::unserializeRTC(int8_t* data, size_t size) {
+    return unserializeMemory(RETRO_MEMORY_RTC, data, size);
+}
+
+std::pair<int8_t*, size_t> LibretroDroid::serializeRTC() {
+    return serializeMemory(RETRO_MEMORY_RTC);
 }
 
 void LibretroDroid::onSurfaceChanged(unsigned int width, unsigned int height) {
@@ -485,6 +512,12 @@ void LibretroDroid::step() {
 
         // If the application runs too slow it's better to just skip those frames.
         frames = std::min(requestedFrames, 2u);
+
+        if (fpsSync->consumeTimingChanged() && audio) {
+            double inputSampleRate = currentCoreSampleRate * fpsSync->getTimeStretchFactor();
+            audio->updateTiming(inputSampleRate, currentContentFps);
+            updateAudioSampleRateMultiplier();
+        }
     }
 
     for (size_t i = 0; i < frames * frameSpeed; i++) {
@@ -542,12 +575,34 @@ void LibretroDroid::step() {
         Environment::getInstance().clearScreenRotationUpdated();
 
         video->updateRotation(Environment::getInstance().getScreenRotation());
+        dirtyVideo = true;
     }
 }
 
 float LibretroDroid::getAspectRatio() {
     float gameAspectRatio = Environment::getInstance().retrieveGameSpecificAspectRatio();
     return gameAspectRatio > 0 ? gameAspectRatio : defaultAspectRatio;
+}
+
+float LibretroDroid::getDisplayAspectRatio() {
+    std::lock_guard<std::mutex> lock(coreLock);
+    if (!gameLoaded || !core) {
+        return 0.0F;
+    }
+    return video ? video->getLayout().getDisplayAspectRatio() : getAspectRatio();
+}
+
+std::array<float, 4> LibretroDroid::getRenderedViewportBounds() {
+    std::lock_guard<std::mutex> lock(coreLock);
+    if (video) {
+        return video->getLayout().getRenderedViewportBounds();
+    }
+    return {
+        viewportRect.getX(),
+        viewportRect.getY(),
+        viewportRect.getX() + viewportRect.getWidth(),
+        viewportRect.getY() + viewportRect.getHeight(),
+    };
 }
 
 void LibretroDroid::refreshAspectRatio() {
@@ -579,6 +634,22 @@ void LibretroDroid::setFrameSpeed(unsigned int speed) {
 
 void LibretroDroid::setAudioEnabled(bool enabled) {
     audioEnabled = enabled;
+}
+
+void LibretroDroid::updateRefreshRate(float refreshRate) {
+    std::lock_guard<std::mutex> lock(coreLock);
+    if (refreshRate <= 0.0f || std::abs(refreshRate - screenRefreshRate) < 0.5f) {
+        return;
+    }
+    screenRefreshRate = refreshRate;
+    if (gameLoaded) {
+        fpsSync = std::make_unique<FPSSync>(currentContentFps, screenRefreshRate);
+        if (audio) {
+            double inputSampleRate = currentCoreSampleRate * fpsSync->getTimeStretchFactor();
+            audio->updateTiming(inputSampleRate, currentContentFps);
+            updateAudioSampleRateMultiplier();
+        }
+    }
 }
 
 void LibretroDroid::setShaderConfig(ShaderManager::Config shaderConfig) {
@@ -636,13 +707,33 @@ void LibretroDroid::reset() {
     RetroAchievementsManager::getInstance().reset();
 }
 
+bool LibretroDroid::canSerializeState() {
+    std::lock_guard<std::mutex> lock(coreLock);
+
+    if (!gameLoaded || !core) {
+        return false;
+    }
+
+    return core->retro_serialize_size() > 0;
+}
+
 std::pair<int8_t*, size_t> LibretroDroid::serializeState() {
     std::lock_guard<std::mutex> lock(coreLock);
 
-    size_t size = core->retro_serialize_size();
-    auto data = new int8_t[size];
+    if (!gameLoaded || !core) {
+        return std::pair(nullptr, 0);
+    }
 
-    core->retro_serialize(data, size);
+    size_t size = core->retro_serialize_size();
+    if (size == 0) {
+        return std::pair(nullptr, 0);
+    }
+
+    auto data = new int8_t[size];
+    if (!core->retro_serialize(data, size)) {
+        delete[] data;
+        return std::pair(nullptr, 0);
+    }
 
     return std::pair(data, size);
 }
