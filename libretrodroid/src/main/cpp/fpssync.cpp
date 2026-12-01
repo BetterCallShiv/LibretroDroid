@@ -15,6 +15,7 @@
  *     along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+#include <algorithm>
 #include <cmath>
 #include "fpssync.h"
 #include "log.h"
@@ -24,41 +25,48 @@ namespace libretrodroid {
 unsigned FPSSync::advanceFrames() {
     if (useVSync) return 1;
 
-    if (lastFrame == MIN_TIME) {
+    auto now = std::chrono::steady_clock::now();
+    if (lastUpdate == MIN_TIME) {
         start();
+        lastUpdate = now;
+        return 1;
     }
 
-    auto now = std::chrono::steady_clock::now();
-    auto frames = std::max((now - lastFrame) / sampleInterval, (long long) 1);
-    lastFrame = lastFrame + sampleInterval * frames;
+    double elapsed = std::chrono::duration<double>(now - lastUpdate).count();
+    lastUpdate = now;
+    accumulatedSeconds = std::min(accumulatedSeconds + std::max(0.0, elapsed), frameDuration * 2.0);
 
+    unsigned frames = static_cast<unsigned>(std::floor(accumulatedSeconds / frameDuration));
+    accumulatedSeconds -= static_cast<double>(frames) * frameDuration;
     return frames;
 }
 
 FPSSync::FPSSync(double contentRefreshRate, double screenRefreshRate) {
-    this->contentRefreshRate = contentRefreshRate;
-    this->screenRefreshRate = screenRefreshRate;
-    this->useVSync = std::abs(contentRefreshRate - screenRefreshRate) < FPS_TOLERANCE;
-    this->sampleInterval = std::chrono::microseconds((long) ((1000000L / contentRefreshRate)));
+    this->contentRefreshRate = contentRefreshRate > 0.0 ? contentRefreshRate : 60.0;
+    this->screenRefreshRate = screenRefreshRate > 0.0 ? screenRefreshRate : 60.0;
+    this->useVSync = std::abs(this->contentRefreshRate - this->screenRefreshRate) < FPS_TOLERANCE;
+    this->frameDuration = 1.0 / this->contentRefreshRate;
     reset();
 }
 
 void FPSSync::start() {
     LOGI("Starting game with fps %f on a screen with refresh rate %f. Using vsync: %d", contentRefreshRate, screenRefreshRate, useVSync);
-    lastFrame = std::chrono::steady_clock::now();
+    lastUpdate = std::chrono::steady_clock::now();
+    accumulatedSeconds = 0.0;
 }
 
 void FPSSync::reset() {
-    lastFrame = MIN_TIME;
+    lastUpdate = MIN_TIME;
+    accumulatedSeconds = 0.0;
 }
 
 double FPSSync::getTimeStretchFactor() {
-    return useVSync ? contentRefreshRate / screenRefreshRate : 1.0;
+    // Under VSync the core runs at screenRefreshRate instead of contentRefreshRate,
+    // so audio samples arrive scaled by screenRefreshRate / contentRefreshRate.
+    return useVSync ? screenRefreshRate / contentRefreshRate : 1.0;
 }
 
 void FPSSync::wait() {
-    if (useVSync) return;
-    std::this_thread::sleep_until(lastFrame);
 }
 
 } //namespace libretrodroid

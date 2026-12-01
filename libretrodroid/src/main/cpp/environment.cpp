@@ -65,6 +65,10 @@ void Environment::deinitialize() {
     gameGeometryHeight = 0;
     gameGeometryAspectRatio = -1.0f;
 
+    systemAVTimingUpdated = false;
+    systemAVTimingFps = 0.0;
+    systemAVTimingSampleRate = 0.0;
+
     rumbleStates.fill(libretrodroid::RumbleState {});
 
     hasMemoryMap = false;
@@ -318,8 +322,22 @@ bool Environment::handle_callback_environment(unsigned cmd, void *data) {
             LOGD("Called RETRO_ENVIRONMENT_GET_PERF_INTERFACE");
             return false;
 
-            // TODO... RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO can also change frame-rate
-        case RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO:
+        case RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO: {
+            const auto *avInfo = static_cast<const struct retro_system_av_info *>(data);
+            if (avInfo != nullptr) {
+                gameGeometryHeight = avInfo->geometry.base_height;
+                gameGeometryWidth = avInfo->geometry.base_width;
+                gameGeometryAspectRatio = avInfo->geometry.aspect_ratio;
+                gameGeometryUpdated = true;
+                if (avInfo->timing.fps > 0.0 && avInfo->timing.sample_rate > 0.0) {
+                    systemAVTimingFps = avInfo->timing.fps;
+                    systemAVTimingSampleRate = avInfo->timing.sample_rate;
+                    systemAVTimingUpdated = true;
+                }
+            }
+            return true;
+        }
+
         case RETRO_ENVIRONMENT_SET_GEOMETRY: {
             struct retro_game_geometry *geometry = static_cast<struct retro_game_geometry *>(data);
             gameGeometryHeight = geometry->base_height;
@@ -448,6 +466,22 @@ unsigned int Environment::getGameGeometryHeight() const {
 
 float Environment::getGameGeometryAspectRatio() const {
     return gameGeometryAspectRatio;
+}
+
+double Environment::getSystemAVTimingFps() const {
+    return systemAVTimingFps;
+}
+
+double Environment::getSystemAVTimingSampleRate() const {
+    return systemAVTimingSampleRate;
+}
+
+bool Environment::isSystemAVTimingUpdated() const {
+    return systemAVTimingUpdated;
+}
+
+void Environment::clearSystemAVTimingUpdated() {
+    systemAVTimingUpdated = false;
 }
 
 const std::vector<struct Variable> Environment::getVariables() const {

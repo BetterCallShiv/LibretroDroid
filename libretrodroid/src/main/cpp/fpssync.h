@@ -19,37 +19,35 @@
 #define LIBRETRODROID_FPSSYNC_H
 
 #include <chrono>
-#include <thread>
 
 namespace libretrodroid {
 
 typedef std::chrono::steady_clock::time_point TimePoint;
-typedef std::chrono::duration<long, std::micro> Duration;
 
 class FPSSync {
 public:
     FPSSync(double contentRefreshRate, double screenRefreshRate);
-    ~FPSSync() { }
+    ~FPSSync() = default;
 
     void reset();
     unsigned advanceFrames();
     void wait();
     double getTimeStretchFactor();
-private:
 
+private:
     double screenRefreshRate;
     double contentRefreshRate;
     bool useVSync;
-    const double FPS_TOLERANCE = 5;
+    const double FPS_TOLERANCE = 1.5;
 
     const TimePoint MIN_TIME = TimePoint::min();
     void start();
 
-    TimePoint lastFrame = MIN_TIME;
-    Duration sampleInterval;
+    TimePoint lastUpdate = MIN_TIME;
+    double frameDuration = 1.0 / 60.0;
+    double accumulatedSeconds = 0.0;
 };
 
 }
-
 
 #endif //LIBRETRODROID_FPSSYNC_H

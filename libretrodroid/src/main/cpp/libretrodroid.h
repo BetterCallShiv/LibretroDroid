@@ -22,6 +22,7 @@
 
 #include <EGL/egl.h>
 
+#include <array>
 #include <string>
 #include <vector>
 #include <unordered_set>
@@ -147,6 +148,8 @@ public:
 
 private:
     void updateAudioSampleRateMultiplier();
+    void queueSingleAudioSample(int16_t left, int16_t right);
+    void flushSingleAudioSamples();
     float findDefaultAspectRatio(const retro_system_av_info &system_av_info);
     void afterGameLoad();
 
@@ -179,6 +182,12 @@ private:
 
     float defaultAspectRatio = 1.0;
     bool dirtyVideo = false;
+    double currentContentFps = 60.0;
+    double currentCoreSampleRate = 48000.0;
+
+    static constexpr size_t SINGLE_SAMPLE_BATCH_FRAMES = 64;
+    std::array<int16_t, SINGLE_SAMPLE_BATCH_FRAMES * 2> singleSampleBuffer {};
+    size_t singleSampleFrames = 0;
 
     std::mutex coreLock;
 

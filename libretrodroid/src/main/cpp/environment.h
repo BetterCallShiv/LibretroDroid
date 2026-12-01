@@ -102,6 +102,11 @@ public:
     bool isGameGeometryUpdated() const;
     void clearGameGeometryUpdated();
 
+    double getSystemAVTimingFps() const;
+    double getSystemAVTimingSampleRate() const;
+    bool isSystemAVTimingUpdated() const;
+    void clearSystemAVTimingUpdated();
+
     std::array<libretrodroid::RumbleState, 4> & getLastRumbleStates();
 
     const std::vector<struct Variable> getVariables() const;
@@ -148,6 +153,10 @@ private:
     unsigned gameGeometryWidth = 0;
     unsigned gameGeometryHeight = 0;
     float gameGeometryAspectRatio = -1.0f;
+
+    bool systemAVTimingUpdated = false;
+    double systemAVTimingFps = 0.0;
+    double systemAVTimingSampleRate = 0.0;
 
     std::array<libretrodroid::RumbleState, 4> rumbleStates;
 

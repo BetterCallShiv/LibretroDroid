@@ -19,6 +19,7 @@
 
 #include <EGL/egl.h>
 
+#include <cmath>
 #include <string>
 #include <utility>
 #include <vector>
@@ -63,11 +64,30 @@ void LibretroDroid::callback_hw_video_refresh(
 }
 
 void LibretroDroid::callback_audio_sample(int16_t left, int16_t right) {
-    LOGE("callback audio sample (left, right) has been called");
+    LibretroDroid::getInstance().queueSingleAudioSample(left, right);
 }
 
 size_t LibretroDroid::callback_set_audio_sample_batch(const int16_t *data, size_t frames) {
-    return LibretroDroid::getInstance().handleAudioCallback(data, frames);
+    LibretroDroid& instance = LibretroDroid::getInstance();
+    instance.flushSingleAudioSamples();
+    return instance.handleAudioCallback(data, frames);
+}
+
+void LibretroDroid::queueSingleAudioSample(int16_t left, int16_t right) {
+    singleSampleBuffer[singleSampleFrames * 2] = left;
+    singleSampleBuffer[singleSampleFrames * 2 + 1] = right;
+    singleSampleFrames++;
+    if (singleSampleFrames >= SINGLE_SAMPLE_BATCH_FRAMES) {
+        flushSingleAudioSamples();
+    }
+}
+
+void LibretroDroid::flushSingleAudioSamples() {
+    if (singleSampleFrames > 0) {
+        size_t framesToFlush = singleSampleFrames;
+        singleSampleFrames = 0;
+        handleAudioCallback(singleSampleBuffer.data(), framesToFlush);
+    }
 }
 
 void LibretroDroid::callback_retro_set_input_poll() {
@@ -97,6 +117,9 @@ void LibretroDroid::resetGlobalVariables() {
     fpsSync = nullptr;
     input = nullptr;
     rumble = nullptr;
+    singleSampleFrames = 0;
+    currentContentFps = 60.0;
+    currentCoreSampleRate = 48000.0;
 }
 
 int LibretroDroid::availableDisks() {
@@ -425,6 +448,7 @@ void LibretroDroid::destroy() {
     rumble = nullptr;
     fpsSync = nullptr;
     audio = nullptr;
+    singleSampleFrames = 0;
 
     Environment::getInstance().deinitialize();
     VFS::getInstance().deinitialize();
@@ -443,6 +467,7 @@ void LibretroDroid::resume() {
 void LibretroDroid::pause() {
     LOGD("Performing libretrodroid pause");
     audio->stop();
+    singleSampleFrames = 0;
 
     RetroAchievementsManager::getInstance().idle();
 
@@ -466,9 +491,31 @@ void LibretroDroid::step() {
         core->retro_run();
         RetroAchievementsManager::getInstance().doFrame();
     }
+    flushSingleAudioSamples();
 
-    if (video && !video->rendersInVideoCallback()) {
-        video->renderFrame();
+    if (Environment::getInstance().isSystemAVTimingUpdated()) {
+        double newFps = Environment::getInstance().getSystemAVTimingFps();
+        double newSampleRate = Environment::getInstance().getSystemAVTimingSampleRate();
+        Environment::getInstance().clearSystemAVTimingUpdated();
+
+        struct retro_system_av_info av_info {};
+        core->retro_get_system_av_info(&av_info);
+        defaultAspectRatio = findDefaultAspectRatio(av_info);
+
+        if (std::abs(newFps - currentContentFps) > 1e-4 ||
+            std::abs(newSampleRate - currentCoreSampleRate) > 0.5) {
+            currentContentFps = newFps;
+            currentCoreSampleRate = newSampleRate;
+            fpsSync = std::make_unique<FPSSync>(currentContentFps, screenRefreshRate);
+            if (audio) {
+                double inputSampleRate = currentCoreSampleRate * fpsSync->getTimeStretchFactor();
+                audio->updateTiming(inputSampleRate, currentContentFps);
+            }
+        }
+    }
+
+    if (video && (frames == 0 || !video->rendersInVideoCallback())) {
+        video->renderFrame(frames == 0);
     }
 
     if (fpsSync) {
@@ -623,14 +670,18 @@ void LibretroDroid::clearRequiresVideoRefresh() {
 void LibretroDroid::afterGameLoad() {
     struct retro_system_av_info system_av_info {};
     core->retro_get_system_av_info(&system_av_info);
+    Environment::getInstance().clearSystemAVTimingUpdated();
 
-    fpsSync = std::make_unique<FPSSync>(system_av_info.timing.fps, screenRefreshRate);
+    currentContentFps = system_av_info.timing.fps;
+    currentCoreSampleRate = system_av_info.timing.sample_rate;
 
-    double inputSampleRate = system_av_info.timing.sample_rate * fpsSync->getTimeStretchFactor();
+    fpsSync = std::make_unique<FPSSync>(currentContentFps, screenRefreshRate);
+
+    double inputSampleRate = currentCoreSampleRate * fpsSync->getTimeStretchFactor();
 
     audio = std::make_unique<Audio>(
-        (int32_t) std::lround(inputSampleRate),
-        system_av_info.timing.fps,
+        inputSampleRate,
+        currentContentFps,
         preferLowLatencyAudio
     );
 

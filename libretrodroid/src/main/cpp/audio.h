@@ -20,11 +20,13 @@
 
 #include <array>
 #include <atomic>
+#include <cstdint>
+#include <memory>
 #include <unistd.h>
 #include <oboe/Oboe.h>
 #include <oboe/FifoBuffer.h>
 
-#include "resamplers/linearresampler.h"
+#include "resamplers/sincresampler.h"
 
 namespace libretrodroid {
 
@@ -35,15 +37,16 @@ private:
         bool useLowLatencyStream;
     };
 
-    const AudioLatencySettings DEFAULT_LATENCY_SETTINGS { 8, false };
-    const AudioLatencySettings LOW_LATENCY_SETTINGS { 4, true };
+    const AudioLatencySettings DEFAULT_LATENCY_SETTINGS { 12, false };
+    const AudioLatencySettings LOW_LATENCY_SETTINGS { 6, true };
 
 public:
-    Audio(int32_t sampleRate, double refreshRate, bool preferLowLatencyAudio);
+    Audio(double sampleRate, double refreshRate, bool preferLowLatencyAudio);
     ~Audio() override = default;
 
     void start();
     void stop();
+    void updateTiming(double newSampleRate, double newRefreshRate);
 
     oboe::DataCallbackResult onAudioReady(
         oboe::AudioStream *oboeStream,
@@ -71,24 +74,27 @@ private:
     const double maxp = 0.003;
     const double maxi = 0.02;
 
-    LinearResampler resampler;
+    SincResampler resampler;
     std::unique_ptr<oboe::FifoBuffer> fifoBuffer = nullptr;
-    std::unique_ptr<int16_t[]> temporaryAudioBuffer = nullptr;
-    int32_t temporaryAudioBufferSize = 0;
 
     oboe::ManagedStream stream = nullptr;
     std::unique_ptr<oboe::LatencyTuner> latencyTuner = nullptr;
 
     bool startRequested = false;
-    int32_t inputSampleRate;
+    double inputSampleRate = 48000.0;
     double contentRefreshRate = 60.0;
 
-    double baseConversionFactor = 1.0;
-
-    double framesToSubmit = 0.0;
-    double errorIntegral = 0.0;
-
+    std::atomic<double> baseConversionFactor { 1.0 };
     std::atomic<double> playbackSpeed { 1.0 };
+    std::atomic<bool> prebuffering { true };
+    std::atomic<bool> resetPending { true };
+
+    static constexpr int64_t CALLBACK_STALL_THRESHOLD_NS = 80000000LL;
+
+    double errorIntegral = 0.0;
+    float lastOutputL = 0.0f;
+    float lastOutputR = 0.0f;
+    std::atomic<int64_t> lastCallbackTimeNs { 0 };
 
     std::unique_ptr<AudioLatencySettings> audioLatencySettings;
 };

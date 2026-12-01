@@ -19,14 +19,15 @@
 
 #include "audio.h"
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <memory>
 
 namespace libretrodroid {
 
-Audio::Audio(int32_t sampleRate, double refreshRate, bool preferLowLatencyAudio) {
-    LOGI("Audio initialization has been called with input sample rate %d", sampleRate);
+Audio::Audio(double sampleRate, double refreshRate, bool preferLowLatencyAudio) {
+    LOGI("Audio initialization has been called with input sample rate %.3f", sampleRate);
 
     contentRefreshRate = refreshRate;
     inputSampleRate = sampleRate;
@@ -37,7 +38,7 @@ Audio::Audio(int32_t sampleRate, double refreshRate, bool preferLowLatencyAudio)
 bool Audio::initializeStream() {
     LOGI("Using low latency stream: %d", audioLatencySettings->useLowLatencyStream);
 
-    int32_t audioBufferSize = computeAudioBufferSize();
+    int32_t audioBufferSizeFrames = computeAudioBufferSize();
 
     oboe::AudioStreamBuilder builder;
     builder.setChannelCount(2);
@@ -52,18 +53,28 @@ bool Audio::initializeStream() {
         int32_t defaultOutputRate = oboe::DefaultStreamValues::SampleRate > 0
             ? oboe::DefaultStreamValues::SampleRate
             : 48000;
-        double maxLatency = computeMaximumLatency();
-        int32_t outputCallbackFrames = roundToEven(defaultOutputRate / (500.0 / maxLatency)) / 10;
-        builder.setFramesPerCallback(std::max(outputCallbackFrames, 64));
+        int32_t outputCallbackFrames = std::clamp(
+            roundToEven(static_cast<int32_t>(std::lround(defaultOutputRate * 0.02))),
+            256,
+            960
+        );
+        builder.setFramesPerCallback(outputCallbackFrames);
     }
 
     oboe::Result result = builder.openManagedStream(stream);
     if (result == oboe::Result::OK) {
-        baseConversionFactor = (double) inputSampleRate / stream->getSampleRate();
-        fifoBuffer = std::make_unique<oboe::FifoBuffer>(2, audioBufferSize);
-        temporaryAudioBufferSize = std::max(audioBufferSize * 8, 65536);
-        temporaryAudioBuffer = std::unique_ptr<int16_t[]>(new int16_t[temporaryAudioBufferSize]);
-        latencyTuner = std::make_unique<oboe::LatencyTuner>(*stream);
+        double streamRate = static_cast<double>(stream->getSampleRate());
+        baseConversionFactor.store(
+            streamRate > 0.0 ? (inputSampleRate / streamRate) : 1.0,
+            std::memory_order_relaxed
+        );
+        fifoBuffer = std::make_unique<oboe::FifoBuffer>(sizeof(int16_t) * 2, audioBufferSizeFrames);
+        latencyTuner = audioLatencySettings->useLowLatencyStream
+            ? std::make_unique<oboe::LatencyTuner>(*stream)
+            : nullptr;
+        prebuffering.store(true, std::memory_order_release);
+        resetPending.store(true, std::memory_order_release);
+        lastCallbackTimeNs.store(0, std::memory_order_release);
         return true;
     } else {
         LOGE("Failed to create stream. Error: %s", oboe::convertToText(result));
@@ -71,6 +82,22 @@ bool Audio::initializeStream() {
         latencyTuner = nullptr;
         return false;
     }
+}
+
+void Audio::updateTiming(double newSampleRate, double newRefreshRate) {
+    if (newSampleRate <= 0.0 || newRefreshRate <= 0.0) {
+        return;
+    }
+    inputSampleRate = newSampleRate;
+    contentRefreshRate = newRefreshRate;
+    if (stream != nullptr) {
+        double streamRate = static_cast<double>(stream->getSampleRate());
+        if (streamRate > 0.0) {
+            baseConversionFactor.store(inputSampleRate / streamRate, std::memory_order_relaxed);
+        }
+    }
+    prebuffering.store(true, std::memory_order_release);
+    resetPending.store(true, std::memory_order_release);
 }
 
 std::unique_ptr<Audio::AudioLatencySettings> Audio::findBestLatencySettings(bool preferLowLatencyAudio) {
@@ -84,29 +111,55 @@ std::unique_ptr<Audio::AudioLatencySettings> Audio::findBestLatencySettings(bool
 int32_t Audio::computeAudioBufferSize() {
     double maxLatency = computeMaximumLatency();
     LOGI("Average audio latency set to: %f ms", maxLatency * 0.5);
-    double sampleRateDivisor = 500.0 / maxLatency;
-    return roundToEven(inputSampleRate / sampleRateDivisor);
+    double sampleRateDivisor = 1000.0 / maxLatency;
+    return std::max(roundToEven(static_cast<int32_t>(std::lround(inputSampleRate / sampleRateDivisor))), 64);
 }
 
 double Audio::computeMaximumLatency() const {
-    double maxLatency = (audioLatencySettings->bufferSizeInVideoFrames / contentRefreshRate) * 1000;
+    double maxLatency = (audioLatencySettings->bufferSizeInVideoFrames / contentRefreshRate) * 1000.0;
     return std::max(maxLatency, 32.0);
 }
 
 void Audio::start() {
     startRequested = true;
-    if (stream != nullptr)
+    if (stream != nullptr && stream->getState() != oboe::StreamState::Started) {
+        if (fifoBuffer) {
+            fifoBuffer->setReadCounter(fifoBuffer->getWriteCounter());
+        }
+        lastCallbackTimeNs.store(0, std::memory_order_release);
+    }
+    prebuffering.store(true, std::memory_order_release);
+    resetPending.store(true, std::memory_order_release);
+    if (stream != nullptr) {
         stream->requestStart();
+    }
 }
 
 void Audio::stop() {
     startRequested = false;
-    if (stream != nullptr)
+    lastCallbackTimeNs.store(0, std::memory_order_release);
+    prebuffering.store(true, std::memory_order_release);
+    resetPending.store(true, std::memory_order_release);
+    if (stream != nullptr) {
         stream->requestStop();
+    }
 }
 
 void Audio::write(const int16_t *data, size_t frames) {
-    fifoBuffer->write(data, frames * 2);
+    if (!fifoBuffer || data == nullptr || frames == 0) {
+        return;
+    }
+    int64_t lastCbNs = lastCallbackTimeNs.load(std::memory_order_acquire);
+    if (lastCbNs == 0) {
+        return;
+    }
+    int64_t nowNs = std::chrono::steady_clock::now().time_since_epoch().count();
+    if ((nowNs - lastCbNs) > CALLBACK_STALL_THRESHOLD_NS) {
+        return;
+    }
+
+    int32_t requested = static_cast<int32_t>(frames);
+    fifoBuffer->write(data, requested);
 }
 
 void Audio::setPlaybackSpeed(const double newPlaybackSpeed) {
@@ -118,60 +171,95 @@ oboe::DataCallbackResult Audio::onAudioReady(oboe::AudioStream *oboeStream, void
         return oboe::DataCallbackResult::Continue;
     }
 
+    int64_t nowNs = std::chrono::steady_clock::now().time_since_epoch().count();
+    int64_t prevNs = lastCallbackTimeNs.load(std::memory_order_relaxed);
+    if (prevNs != 0 && (nowNs - prevNs) > CALLBACK_STALL_THRESHOLD_NS) {
+        if (fifoBuffer) {
+            fifoBuffer->setReadCounter(fifoBuffer->getWriteCounter());
+        }
+        resetPending.store(true, std::memory_order_release);
+    }
+    lastCallbackTimeNs.store(nowNs, std::memory_order_release);
+
     auto outputArray = reinterpret_cast<int16_t *>(audioData);
-    if (!fifoBuffer || !temporaryAudioBuffer || temporaryAudioBufferSize < 2) {
+    if (!fifoBuffer) {
         std::memset(outputArray, 0, static_cast<size_t>(numFrames) * 2 * sizeof(int16_t));
         return oboe::DataCallbackResult::Continue;
     }
 
-    double dynamicBufferFactor = computeDynamicBufferConversionFactor(0.001 * numFrames);
-    double currentSpeed = playbackSpeed.load(std::memory_order_relaxed);
-    double finalConversionFactor = baseConversionFactor * dynamicBufferFactor * currentSpeed;
-
-    // When using low-latency stream, numFrames is very low (~100) and the dynamic buffer scaling doesn't work with rounding.
-    // By keeping track of the "fractional" frames we can keep the error smaller.
-    framesToSubmit += numFrames * finalConversionFactor;
-    int32_t currentFramesToSubmit = std::round(framesToSubmit);
-    framesToSubmit -= currentFramesToSubmit;
-
-    int32_t maxTempFrames = temporaryAudioBufferSize / 2;
-    int32_t framesToRead = std::clamp(currentFramesToSubmit, 0, maxTempFrames);
-    if (framesToRead <= 0) {
-        std::memset(outputArray, 0, static_cast<size_t>(numFrames) * 2 * sizeof(int16_t));
-    } else {
-        fifoBuffer->readNow(temporaryAudioBuffer.get(), framesToRead * 2);
-        resampler.resample(temporaryAudioBuffer.get(), framesToRead, outputArray, numFrames);
+    if (resetPending.exchange(false, std::memory_order_acq_rel)) {
+        resampler.reset();
+        errorIntegral = 0.0;
+        lastOutputL = 0.0f;
+        lastOutputR = 0.0f;
+        prebuffering.store(true, std::memory_order_relaxed);
     }
 
-    latencyTuner->tune();
+    int32_t capacity = static_cast<int32_t>(fifoBuffer->getBufferCapacityInFrames());
+    int32_t available = static_cast<int32_t>(fifoBuffer->getFullFramesAvailable());
+
+    int32_t targetPrebuffer = audioLatencySettings->useLowLatencyStream
+        ? std::max<int32_t>(capacity / 3, 16)
+        : std::max<int32_t>(capacity / 2, 16);
+    if (prebuffering.load(std::memory_order_relaxed)) {
+        if (available < targetPrebuffer) {
+            std::memset(outputArray, 0, static_cast<size_t>(numFrames) * 2 * sizeof(int16_t));
+            return oboe::DataCallbackResult::Continue;
+        }
+        prebuffering.store(false, std::memory_order_relaxed);
+    }
+
+    double dynamicBufferFactor = computeDynamicBufferConversionFactor(0.001 * numFrames);
+    double currentSpeed = playbackSpeed.load(std::memory_order_relaxed);
+    double finalConversionFactor =
+        baseConversionFactor.load(std::memory_order_relaxed) * dynamicBufferFactor * currentSpeed;
+
+    int32_t underrunFrame = numFrames;
+    bool ok = resampler.resampleFromFifo(*fifoBuffer, outputArray, numFrames, finalConversionFactor, underrunFrame);
+
+    if (ok) {
+        lastOutputL = static_cast<float>(outputArray[(numFrames - 1) * 2]);
+        lastOutputR = static_cast<float>(outputArray[(numFrames - 1) * 2 + 1]);
+    } else {
+        if (underrunFrame > 0) {
+            lastOutputL = static_cast<float>(outputArray[(underrunFrame - 1) * 2]);
+            lastOutputR = static_cast<float>(outputArray[(underrunFrame - 1) * 2 + 1]);
+        }
+        for (int32_t i = underrunFrame; i < numFrames; ++i) {
+            lastOutputL *= 0.94f;
+            lastOutputR *= 0.94f;
+            outputArray[i * 2] = static_cast<int16_t>(std::lroundf(lastOutputL));
+            outputArray[i * 2 + 1] = static_cast<int16_t>(std::lroundf(lastOutputR));
+        }
+        if (fifoBuffer->getFullFramesAvailable() == 0) {
+            prebuffering.store(true, std::memory_order_relaxed);
+        }
+    }
+
+    if (latencyTuner) {
+        latencyTuner->tune();
+    }
 
     return oboe::DataCallbackResult::Continue;
 }
 
-// To prevent audio buffer overruns or underruns we set up a PI controller. The idea is to run the
-// audio slower when the buffer is empty and faster when it's full.
 double Audio::computeDynamicBufferConversionFactor(double dt) {
     double framesCapacityInBuffer = fifoBuffer->getBufferCapacityInFrames();
     double framesAvailableInBuffer = fifoBuffer->getFullFramesAvailable();
 
-    // Error is represented by normalized distance to half buffer utilization. Range [-1.0, 1.0]
-    double errorMeasure = (framesCapacityInBuffer - 2.0f * framesAvailableInBuffer) / framesCapacityInBuffer;
+    double errorMeasure = (framesCapacityInBuffer - 2.0 * framesAvailableInBuffer) / framesCapacityInBuffer;
 
-    errorIntegral += errorMeasure * dt;
+    double maxIntegral = maxi / ki;
+    errorIntegral = std::clamp(errorIntegral + errorMeasure * dt, -maxIntegral, maxIntegral);
 
-    // Wikipedia states that human ear resolution is around 3.6 Hz within the octave of 1000–2000 Hz.
-    // This changes continuously, so we should try to keep it a very low value.
     double proportionalAdjustment = std::clamp(kp * errorMeasure, -maxp, maxp);
-
-    // Ki is a lot lower, so it's safe if it exceeds the ear threshold. Hopefully convergence will
-    // be slow enough to be not perceptible. We need to battle test this value.
     double integralAdjustment = std::clamp(ki * errorIntegral, -maxi, maxi);
 
     double finalAdjustment = proportionalAdjustment + integralAdjustment;
 
     LOGD("Audio speed adjustments (p: %f) (i: %f)", proportionalAdjustment, integralAdjustment);
 
-    return 1.0 - (finalAdjustment);
+    return 1.0 - finalAdjustment;
 }
 
 int32_t Audio::roundToEven(int32_t x) {
@@ -182,8 +270,9 @@ void Audio::onErrorAfterClose(oboe::AudioStream* oldStream, oboe::Result result)
     AudioStreamErrorCallback::onErrorAfterClose(oldStream, result);
     LOGI("Stream error in oboe::onErrorAfterClose %s", oboe::convertToText(result));
 
-    if (result != oboe::Result::ErrorDisconnected)
+    if (result != oboe::Result::ErrorDisconnected) {
         return;
+    }
 
     initializeStream();
     if (startRequested) {
