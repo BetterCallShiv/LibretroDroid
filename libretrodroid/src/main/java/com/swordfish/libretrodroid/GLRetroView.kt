@@ -95,6 +95,7 @@ class GLRetroView(
     private var lastReportedRefreshRate: Float = 60f
     private var displayManager: DisplayManager? = null
     private var displayListener: DisplayManager.DisplayListener? = null
+    private var activeTouchPointerId: Int = MotionEvent.INVALID_POINTER_ID
 
     init {
         openGLESVersion = getGLESVersion(context)
@@ -206,23 +207,83 @@ class GLRetroView(
     }
 
     override fun onTouchEvent(event: MotionEvent?): Boolean {
-        val position = when (event?.actionMasked) {
-            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> {
-                normalizeTouchCoordinates(event.x, event.y)
-            }
-
-            MotionEvent.ACTION_UP -> {
-                TOUCH_EVENT_OUTSIDE
-            }
-
-            else -> null
+        if (event == null || width <= 0 || height <= 0) {
+            return true
         }
 
-        if (position != null) {
-            LibretroDroid.onTouchEvent(position.x, position.y)
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                val x = event.getX(0)
+                val y = event.getY(0)
+                if (isPointInsideViewport(x, y)) {
+                    activeTouchPointerId = event.getPointerId(0)
+                    val position = normalizeTouchCoordinates(x, y)
+                    LibretroDroid.onTouchEvent(position.x, position.y)
+                } else {
+                    activeTouchPointerId = MotionEvent.INVALID_POINTER_ID
+                }
+            }
+
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                if (activeTouchPointerId == MotionEvent.INVALID_POINTER_ID) {
+                    val index = event.actionIndex
+                    val x = event.getX(index)
+                    val y = event.getY(index)
+                    if (isPointInsideViewport(x, y)) {
+                        activeTouchPointerId = event.getPointerId(index)
+                        val position = normalizeTouchCoordinates(x, y)
+                        LibretroDroid.onTouchEvent(position.x, position.y)
+                    }
+                }
+            }
+
+            MotionEvent.ACTION_MOVE -> {
+                if (activeTouchPointerId != MotionEvent.INVALID_POINTER_ID) {
+                    val index = event.findPointerIndex(activeTouchPointerId)
+                    if (index != -1) {
+                        val position = normalizeTouchCoordinates(event.getX(index), event.getY(index))
+                        LibretroDroid.onTouchEvent(position.x, position.y)
+                    } else {
+                        activeTouchPointerId = MotionEvent.INVALID_POINTER_ID
+                        LibretroDroid.onTouchEvent(TOUCH_EVENT_OUTSIDE.x, TOUCH_EVENT_OUTSIDE.y)
+                    }
+                }
+            }
+
+            MotionEvent.ACTION_POINTER_UP -> {
+                val liftedIndex = event.actionIndex
+                if (event.getPointerId(liftedIndex) == activeTouchPointerId) {
+                    val nextIndex =
+                        (0 until event.pointerCount).firstOrNull { index ->
+                            index != liftedIndex && isPointInsideViewport(event.getX(index), event.getY(index))
+                        }
+                    if (nextIndex != null) {
+                        activeTouchPointerId = event.getPointerId(nextIndex)
+                        val position = normalizeTouchCoordinates(event.getX(nextIndex), event.getY(nextIndex))
+                        LibretroDroid.onTouchEvent(position.x, position.y)
+                    } else {
+                        activeTouchPointerId = MotionEvent.INVALID_POINTER_ID
+                        LibretroDroid.onTouchEvent(TOUCH_EVENT_OUTSIDE.x, TOUCH_EVENT_OUTSIDE.y)
+                    }
+                }
+            }
+
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                if (activeTouchPointerId != MotionEvent.INVALID_POINTER_ID) {
+                    activeTouchPointerId = MotionEvent.INVALID_POINTER_ID
+                    LibretroDroid.onTouchEvent(TOUCH_EVENT_OUTSIDE.x, TOUCH_EVENT_OUTSIDE.y)
+                }
+            }
         }
 
         return true
+    }
+
+    private fun isPointInsideViewport(x: Float, y: Float): Boolean {
+        val normalizedX = x / width
+        val normalizedY = y / height
+        return normalizedX in viewport.left..viewport.right &&
+            normalizedY in viewport.top..viewport.bottom
     }
 
     private fun clamp(x: Float, min: Float, max: Float) = minOf(maxOf(x, min), max)
