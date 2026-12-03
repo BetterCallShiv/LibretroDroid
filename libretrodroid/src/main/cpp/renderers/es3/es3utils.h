@@ -25,6 +25,7 @@
 #include "GLES3/gl3ext.h"
 
 #include "../../shadermanager.h"
+#include "../renderer.h"
 
 namespace libretrodroid {
 
@@ -59,6 +60,14 @@ public:
     );
 
     static void deleteFramebuffer(std::unique_ptr<Framebuffer> data, bool deleteFramebufferObject = true);
+
+    static Renderer::PassData buildPassData(
+        unsigned int layer,
+        const Framebuffers& framebuffers,
+        unsigned int baseWidth,
+        unsigned int baseHeight,
+        bool hasMixFramesPrefix
+    );
 };
 
 }

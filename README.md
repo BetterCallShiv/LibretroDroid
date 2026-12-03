@@ -8,7 +8,7 @@ LibretroDroid is a simple C++ LibRetro frontend library for Android. It's poweri
 * Gamepad events
 * Serialization and Deserialization of game states
 * Serialization and Deserialization of SaveRAM
-* Simple shader effects (CRT and LCD)
+* Shader effects (`Default`, `CRT`, `LCD`, `Sharp`, `CUT`/`CUT2`/`CUT3`, `AANN`, `Pixel_AA`, `Smuberstep`, `Pixellate`, `Sharp-Bilinear`, `ZFastCRT`, `Fake-CRT-Geom`, `CRT-Geom`, `DOT`, `LCD-Grid-V2`, `Retro-V2`, `SuperEagle`, `SABR`, and composable `Mix-Frames` temporal motion blur)
 * Touchscreen
 * Multiple disk support
 * Core variables

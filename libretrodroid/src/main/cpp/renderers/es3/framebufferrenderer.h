@@ -36,6 +36,7 @@ public:
         ShaderManager::Chain shaders
     );
     uintptr_t getTexture() override;
+    uintptr_t getPreviousTexture() override;
     uintptr_t getFramebuffer() override;
     void onNewFrame(const void *data, unsigned width, unsigned height, size_t pitch) override;
     void setPixelFormat(int pixelFormat) override;
@@ -53,14 +54,21 @@ private:
     unsigned int width;
     unsigned int height;
 
-    bool isDirty = false;
+    bool buffersDirty = false;
+    bool passesDirty = false;
+    unsigned int currentIndex = 0;
+    bool hasValidFrame = false;
+    bool hasPreviousFrame = false;
 
-    std::unique_ptr<ES3Utils::Framebuffer> framebuffer = std::make_unique<ES3Utils::Framebuffer>();
+    std::unique_ptr<ES3Utils::Framebuffer> coreFramebuffers[2];
 
     ShaderManager::Chain shaders;
     std::unique_ptr<ES3Utils::Framebuffers> framebuffers = std::make_unique<ES3Utils::Framebuffers>();
 
     void initializeBuffers();
+    void rebuildShaderPasses();
+    void updateCoreTextureFilter();
+    std::unique_ptr<ES3Utils::Framebuffer> allocateCoreFramebuffer(unsigned int existingFramebuffer = 0);
 };
 
 }

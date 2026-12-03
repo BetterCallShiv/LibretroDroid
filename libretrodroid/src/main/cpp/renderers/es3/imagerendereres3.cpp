@@ -22,8 +22,8 @@
 namespace libretrodroid {
 
 ImageRendererES3::ImageRendererES3() {
-    glGenTextures(1, &currentTexture);
-    glBindTexture(GL_TEXTURE_2D, currentTexture);
+    glGenTextures(2, textures);
+    glBindTexture(GL_TEXTURE_2D, textures[0]);
 }
 
 void ImageRendererES3::onNewFrame(const void *data, unsigned width, unsigned height, size_t pitch) {
@@ -31,11 +31,22 @@ void ImageRendererES3::onNewFrame(const void *data, unsigned width, unsigned hei
         convertDataFrom0RGB1555(data, width, height, pitch);
     }
 
-    if (lastFrameSize.first != width || lastFrameSize.second != height || isDirty) {
+    if (lastFrameSize.first != width || lastFrameSize.second != height || texturesDirty) {
         initializeTextures(width, height);
+    } else if (passesDirty) {
+        rebuildShaderPasses(width, height);
+        updateTextureParameters();
     }
 
-    glBindTexture(GL_TEXTURE_2D, currentTexture);
+    if (!hasValidFrame) {
+        hasValidFrame = true;
+        hasPreviousFrame = false;
+    } else {
+        currentIndex = 1 - currentIndex;
+        hasPreviousFrame = true;
+    }
+
+    glBindTexture(GL_TEXTURE_2D, textures[currentIndex]);
 
     glPixelStorei(GL_UNPACK_ALIGNMENT, bytesPerPixel);
     glPixelStorei(GL_UNPACK_ROW_LENGTH, pitch / bytesPerPixel);
@@ -49,28 +60,44 @@ void ImageRendererES3::onNewFrame(const void *data, unsigned width, unsigned hei
     Renderer::onNewFrame(data, width, height, pitch);
 }
 
-void ImageRendererES3::initializeTextures(unsigned int width, unsigned int height) {
+void ImageRendererES3::rebuildShaderPasses(unsigned int width, unsigned int height) {
     for (auto& i : *framebuffers) {
         ES3Utils::deleteFramebuffer(std::move(i));
     }
     framebuffers = libretrodroid::ES3Utils::buildShaderPasses(width, height, shaders);
+    passesDirty = false;
+}
 
-    glBindTexture(GL_TEXTURE_2D, currentTexture);
-    glTexImage2D(GL_TEXTURE_2D, 0, glInternalFormat, width, height, 0, glFormat, glType, nullptr);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, shaders.linearTexture ? GL_LINEAR : GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, shaders.linearTexture ? GL_LINEAR : GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+void ImageRendererES3::updateTextureParameters() {
+    GLint filter = shaders.linearTexture ? GL_LINEAR : GL_NEAREST;
+    for (unsigned int tex : textures) {
+        glBindTexture(GL_TEXTURE_2D, tex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 
-    if (swapRedAndBlueChannels) {
-        applyGLSwizzle(GL_BLUE, GL_GREEN, GL_RED, GL_ALPHA);
-    } else {
-        applyGLSwizzle(GL_RED, GL_GREEN, GL_BLUE, GL_ALPHA);
+        if (swapRedAndBlueChannels) {
+            applyGLSwizzle(GL_BLUE, GL_GREEN, GL_RED, GL_ALPHA);
+        } else {
+            applyGLSwizzle(GL_RED, GL_GREEN, GL_BLUE, GL_ALPHA);
+        }
     }
-
     glBindTexture(GL_TEXTURE_2D, 0);
+}
 
-    isDirty = false;
+void ImageRendererES3::initializeTextures(unsigned int width, unsigned int height) {
+    rebuildShaderPasses(width, height);
+
+    for (unsigned int tex : textures) {
+        glBindTexture(GL_TEXTURE_2D, tex);
+        glTexImage2D(GL_TEXTURE_2D, 0, glInternalFormat, width, height, 0, glFormat, glType, nullptr);
+    }
+    updateTextureParameters();
+
+    texturesDirty = false;
+    hasValidFrame = false;
+    hasPreviousFrame = false;
 }
 
 void ImageRendererES3::applyGLSwizzle(int r, int g, int b, int a) {
@@ -81,7 +108,11 @@ void ImageRendererES3::applyGLSwizzle(int r, int g, int b, int a) {
 }
 
 uintptr_t ImageRendererES3::getTexture() {
-    return currentTexture;
+    return textures[currentIndex];
+}
+
+uintptr_t ImageRendererES3::getPreviousTexture() {
+    return hasPreviousFrame ? textures[1 - currentIndex] : textures[currentIndex];
 }
 
 uintptr_t ImageRendererES3::getFramebuffer() {
@@ -89,6 +120,9 @@ uintptr_t ImageRendererES3::getFramebuffer() {
 }
 
 void ImageRendererES3::setPixelFormat(int pixelFormat) {
+    if (this->pixelFormat != pixelFormat) {
+        texturesDirty = true;
+    }
     this->pixelFormat = pixelFormat;
 
     switch (pixelFormat) {
@@ -130,24 +164,24 @@ bool ImageRendererES3::rendersInVideoCallback() {
 }
 
 void ImageRendererES3::setShaders(ShaderManager::Chain newShaders) {
-    this->shaders = newShaders;
-    this->isDirty = true;
+    if (this->shaders != newShaders) {
+        this->shaders = std::move(newShaders);
+        if (lastFrameSize.first > 0 && lastFrameSize.second > 0) {
+            rebuildShaderPasses(
+                static_cast<unsigned int>(lastFrameSize.first),
+                static_cast<unsigned int>(lastFrameSize.second)
+            );
+            updateTextureParameters();
+        } else {
+            this->passesDirty = true;
+        }
+    }
 }
 
 Renderer::PassData ImageRendererES3::getPassData(unsigned int layer) {
-    PassData result;
-
-    if (layer >= 0 && layer < framebuffers->size()) {
-        result.framebuffer = framebuffers->at(layer)->framebuffer;
-        result.width = framebuffers->at(layer)->width;
-        result.height = framebuffers->at(layer)->height;
-    }
-
-    if (layer > 0 && layer < framebuffers->size() + 1) {
-        result.texture = framebuffers->at(layer - 1)->texture;
-    }
-
-    return result;
+    unsigned int baseW = lastFrameSize.first > 0 ? static_cast<unsigned int>(lastFrameSize.first) : 0;
+    unsigned int baseH = lastFrameSize.second > 0 ? static_cast<unsigned int>(lastFrameSize.second) : 0;
+    return ES3Utils::buildPassData(layer, *framebuffers, baseW, baseH, shaders.hasMixFramesPrefix);
 }
 
 } //namespace libretrodroid

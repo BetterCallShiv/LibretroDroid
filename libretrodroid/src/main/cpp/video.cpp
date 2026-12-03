@@ -99,14 +99,30 @@ GLuint createProgram(const char* pVertexSource, const char* pFragmentSource) {
     return program;
 }
 
+ShaderManager::Chain Video::resolveShaders(const ShaderManager::Config& config) const {
+    auto shaders = ShaderManager::getShader(config);
+    if (!supportsMultiPass && shaders.hasMixFramesPrefix && shaders.passes.size() > 1) {
+        bool restoredLinear = shaders.passes.front().linear;
+        shaders.passes.erase(shaders.passes.begin());
+        shaders.hasMixFramesPrefix = false;
+        shaders.usesPrevFrame = false;
+        shaders.linearTexture = restoredLinear;
+    }
+    return shaders;
+}
+
 void Video::updateProgram() {
-    if (loadedShaderType.has_value() && loadedShaderType.value() == requestedShaderConfig) {
-        return;
+    ShaderManager::Config desiredShaderConfig;
+    {
+        std::lock_guard<std::mutex> lock(shaderConfigMutex);
+        if (loadedShaderType.has_value() && loadedShaderType.value() == requestedShaderConfig) {
+            return;
+        }
+        desiredShaderConfig = requestedShaderConfig;
+        loadedShaderType = desiredShaderConfig;
     }
 
-    loadedShaderType = requestedShaderConfig;
-
-    auto shaders = ShaderManager::getShader(requestedShaderConfig);
+    auto shaders = resolveShaders(desiredShaderConfig);
 
     shadersChain = {};
 
@@ -127,9 +143,17 @@ void Video::updateProgram() {
 
         shader.gPreviousPassTextureHandle = glGetUniformLocation(shader.gProgram, "previousPass");
 
+        shader.gPrevFrameTextureHandle = glGetUniformLocation(shader.gProgram, "prevFrame");
+
         shader.gTextureSizeHandle = glGetUniformLocation(shader.gProgram, "textureSize");
 
+        shader.gOutputSizeHandle = glGetUniformLocation(shader.gProgram, "outputSize");
+
+        shader.gPreviousPassSizeHandle = glGetUniformLocation(shader.gProgram, "previousPassSize");
+
         shader.gScreenDensityHandle = glGetUniformLocation(shader.gProgram, "screenDensity");
+
+        shader.gFrameCountHandle = glGetUniformLocation(shader.gProgram, "frameCount");
 
         shadersChain.push_back(shader);
     });
@@ -164,6 +188,16 @@ void Video::renderFrame(bool forceRender) {
     }
 
     updateProgram();
+    auto renderedBounds = videoLayout.getRenderedViewportBounds();
+    float finalOutW = std::max(
+        1.0F,
+        (renderedBounds[2] - renderedBounds[0]) * static_cast<float>(videoLayout.getScreenWidth())
+    );
+    float finalOutH = std::max(
+        1.0F,
+        (renderedBounds[3] - renderedBounds[1]) * static_cast<float>(videoLayout.getScreenHeight())
+    );
+
     for (int i = 0; i < shadersChain.size(); ++i) {
         auto shader = shadersChain[i];
         auto passData = renderer->getPassData(i);
@@ -190,7 +224,7 @@ void Video::renderFrame(bool forceRender) {
         glEnableVertexAttribArray(shader.gvCoordinateHandle);
 
         glActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_2D, renderer->getTexture());
+        glBindTexture(GL_TEXTURE_2D, passData.sourceTexture.value_or(renderer->getTexture()));
         glUniform1i(shader.gTextureHandle, 0);
 
         if (shader.gPreviousPassTextureHandle != -1 && passData.texture.has_value()) {
@@ -199,15 +233,49 @@ void Video::renderFrame(bool forceRender) {
             glUniform1i(shader.gPreviousPassTextureHandle, 1);
         }
 
+        if (shader.gPrevFrameTextureHandle != -1) {
+            glActiveTexture(GL_TEXTURE0 + 2);
+            glBindTexture(GL_TEXTURE_2D, renderer->getPreviousTexture());
+            glUniform1i(shader.gPrevFrameTextureHandle, 2);
+        }
+
         glUniform2f(shader.gTextureSizeHandle, getTextureWidth(), getTextureHeight());
 
+        if (shader.gOutputSizeHandle != -1) {
+            float passOutW = isLastPass
+                ? finalOutW
+                : static_cast<float>(passData.width.value_or(static_cast<unsigned int>(finalOutW)));
+            float passOutH = isLastPass
+                ? finalOutH
+                : static_cast<float>(passData.height.value_or(static_cast<unsigned int>(finalOutH)));
+            glUniform2f(shader.gOutputSizeHandle, passOutW, passOutH);
+        }
+
+        if (shader.gPreviousPassSizeHandle != -1) {
+            float prevPassW = static_cast<float>(
+                passData.inputWidth.value_or(static_cast<unsigned int>(std::max(1.0F, getTextureWidth())))
+            );
+            float prevPassH = static_cast<float>(
+                passData.inputHeight.value_or(static_cast<unsigned int>(std::max(1.0F, getTextureHeight())))
+            );
+            glUniform2f(shader.gPreviousPassSizeHandle, prevPassW, prevPassH);
+        }
+
         glUniform1f(shader.gScreenDensityHandle, getScreenDensity());
+
+        if (shader.gFrameCountHandle != -1) {
+            glUniform1f(shader.gFrameCountHandle, static_cast<float>(frameCount % 100000U));
+        }
 
         glDrawArrays(GL_TRIANGLES, 0, 6);
 
         glDisableVertexAttribArray(shader.gvPositionHandle);
         glDisableVertexAttribArray(shader.gvCoordinateHandle);
 
+        if (shader.gPrevFrameTextureHandle != -1) {
+            glActiveTexture(GL_TEXTURE0 + 2);
+            glBindTexture(GL_TEXTURE_2D, 0);
+        }
         if (shader.gPreviousPassTextureHandle != -1 && passData.texture.has_value()) {
             glActiveTexture(GL_TEXTURE0 + 1);
             glBindTexture(GL_TEXTURE_2D, 0);
@@ -234,6 +302,7 @@ float Video::getTextureHeight() {
 void Video::onNewFrame(const void *data, unsigned width, unsigned height, size_t pitch) {
     if (data != nullptr) {
         renderer->onNewFrame(data, width, height, pitch);
+        frameCount = (frameCount + 1) % 100000U;
         isDirty = true;
     }
 }
@@ -292,11 +361,14 @@ Video::Video(
 }
 
 void Video::updateShaderType(ShaderManager::Config shaderConfig) {
+    std::lock_guard<std::mutex> lock(shaderConfigMutex);
     requestedShaderConfig = std::move(shaderConfig);
+    isDirty = true;
 }
 
 void Video::initializeRenderer(RenderingOptions renderingOptions) {
-    auto shaders = ShaderManager::getShader(requestedShaderConfig);
+    supportsMultiPass = renderingOptions.hardwareAccelerated || renderingOptions.openglESVersion >= 3;
+    auto shaders = resolveShaders(requestedShaderConfig);
 
     if (renderingOptions.hardwareAccelerated) {
         renderer = new FramebufferRenderer(

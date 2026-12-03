@@ -38,24 +38,51 @@ FramebufferRenderer::FramebufferRenderer(
 }
 
 void FramebufferRenderer::onNewFrame(const void *data, unsigned width, unsigned height, size_t pitch) {
+    bool sizeChanged = (data != nullptr && width > 0 && height > 0 && (this->width != width || this->height != height));
     if (data != nullptr && width > 0 && height > 0) {
         updateRenderedResolution(width, height);
     }
 
     Renderer::onNewFrame(data, width, height, pitch);
 
-    if (isDirty) {
+    if (sizeChanged) {
         initializeBuffers();
-        isDirty = false;
+        buffersDirty = false;
+        passesDirty = false;
+        return;
+    }
+
+    if (shaders.usesPrevFrame && hasValidFrame && coreFramebuffers[1] != nullptr) {
+        currentIndex = 1 - currentIndex;
+        hasPreviousFrame = true;
+    } else {
+        hasValidFrame = true;
+        hasPreviousFrame = false;
+    }
+
+    if (buffersDirty) {
+        if (shaders.usesPrevFrame && coreFramebuffers[1] == nullptr) {
+            coreFramebuffers[1] = allocateCoreFramebuffer();
+        } else if (!shaders.usesPrevFrame && coreFramebuffers[1] != nullptr) {
+            if (currentIndex == 1) {
+                std::swap(coreFramebuffers[0], coreFramebuffers[1]);
+                currentIndex = 0;
+            }
+            ES3Utils::deleteFramebuffer(std::move(coreFramebuffers[1]));
+            hasPreviousFrame = false;
+        }
+        buffersDirty = false;
+    }
+
+    if (passesDirty) {
+        rebuildShaderPasses();
+        updateCoreTextureFilter();
+        passesDirty = false;
     }
 }
 
-void FramebufferRenderer::initializeBuffers() {
-    framebuffers = ES3Utils::buildShaderPasses(width, height, shaders);
-
-    unsigned int existingFramebuffer = framebuffer ? framebuffer->framebuffer : 0;
-    ES3Utils::deleteFramebuffer(std::move(framebuffer), false);
-    framebuffer = ES3Utils::createFramebuffer(
+std::unique_ptr<ES3Utils::Framebuffer> FramebufferRenderer::allocateCoreFramebuffer(unsigned int existingFramebuffer) {
+    auto fb = ES3Utils::createFramebuffer(
         width,
         height,
         shaders.linearTexture,
@@ -65,18 +92,66 @@ void FramebufferRenderer::initializeBuffers() {
         existingFramebuffer
     );
 
-    glBindFramebuffer(GL_FRAMEBUFFER, framebuffer->framebuffer);
+    glBindFramebuffer(GL_FRAMEBUFFER, fb->framebuffer);
     glClearColor(0.0F, 0.0F, 0.0F, 1.0F);
     glClear(GL_COLOR_BUFFER_BIT | (depth ? GL_DEPTH_BUFFER_BIT : 0));
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    return fb;
+}
+
+void FramebufferRenderer::rebuildShaderPasses() {
+    for (auto& pass : *framebuffers) {
+        ES3Utils::deleteFramebuffer(std::move(pass));
+    }
+    framebuffers = ES3Utils::buildShaderPasses(width, height, shaders);
+}
+
+void FramebufferRenderer::updateCoreTextureFilter() {
+    GLint filter = shaders.linearTexture ? GL_LINEAR : GL_NEAREST;
+    for (auto& fb : coreFramebuffers) {
+        if (fb != nullptr && fb->texture != 0) {
+            glBindTexture(GL_TEXTURE_2D, fb->texture);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+        }
+    }
+    glBindTexture(GL_TEXTURE_2D, 0);
+}
+
+void FramebufferRenderer::initializeBuffers() {
+    rebuildShaderPasses();
+
+    unsigned int existing0 = coreFramebuffers[0] ? coreFramebuffers[0]->framebuffer : 0;
+    unsigned int existing1 = coreFramebuffers[1] ? coreFramebuffers[1]->framebuffer : 0;
+    ES3Utils::deleteFramebuffer(std::move(coreFramebuffers[0]), false);
+    ES3Utils::deleteFramebuffer(std::move(coreFramebuffers[1]), !shaders.usesPrevFrame);
+
+    coreFramebuffers[0] = allocateCoreFramebuffer(existing0);
+    if (shaders.usesPrevFrame) {
+        coreFramebuffers[1] = allocateCoreFramebuffer(existing1);
+    }
+
+    currentIndex = 0;
+    hasValidFrame = false;
+    hasPreviousFrame = false;
 }
 
 uintptr_t FramebufferRenderer::getTexture() {
-    return framebuffer->texture;
+    return coreFramebuffers[currentIndex]->texture;
+}
+
+uintptr_t FramebufferRenderer::getPreviousTexture() {
+    if (shaders.usesPrevFrame && hasPreviousFrame && coreFramebuffers[1] != nullptr) {
+        return coreFramebuffers[1 - currentIndex]->texture;
+    }
+    return coreFramebuffers[currentIndex]->texture;
 }
 
 uintptr_t FramebufferRenderer::getFramebuffer() {
-    return framebuffer->framebuffer;
+    unsigned int writeIdx = (shaders.usesPrevFrame && hasValidFrame && coreFramebuffers[1] != nullptr)
+        ? (1 - currentIndex)
+        : currentIndex;
+    return coreFramebuffers[writeIdx]->framebuffer;
 }
 
 void FramebufferRenderer::setPixelFormat(int pixelFormat) {
@@ -87,7 +162,8 @@ void FramebufferRenderer::updateRenderedResolution(unsigned int width, unsigned 
     if (this->width != width || this->height != height) {
         this->width = width;
         this->height = height;
-        isDirty = true;
+        buffersDirty = true;
+        passesDirty = true;
     }
 }
 
@@ -95,27 +171,24 @@ bool FramebufferRenderer::rendersInVideoCallback() {
     return true;
 }
 
-void FramebufferRenderer::setShaders(ShaderManager::Chain shaders) {
-    if (shaders != this->shaders) {
-        this->shaders = shaders;
-        isDirty = true;
+void FramebufferRenderer::setShaders(ShaderManager::Chain newShaders) {
+    if (newShaders != this->shaders) {
+        if (newShaders.usesPrevFrame != this->shaders.usesPrevFrame) {
+            buffersDirty = true;
+        }
+        this->shaders = std::move(newShaders);
+        if (width > 0 && height > 0) {
+            rebuildShaderPasses();
+            updateCoreTextureFilter();
+            passesDirty = false;
+        } else {
+            passesDirty = true;
+        }
     }
 }
 
 Renderer::PassData FramebufferRenderer::getPassData(unsigned int layer) {
-    PassData result;
-
-    if (layer >= 0 && layer < framebuffers->size()) {
-        result.framebuffer = framebuffers->at(layer)->framebuffer;
-        result.width = framebuffers->at(layer)->width;
-        result.height = framebuffers->at(layer)->height;
-    }
-
-    if (layer > 0 && layer < framebuffers->size() + 1) {
-        result.texture = framebuffers->at(layer - 1)->texture;
-    }
-
-    return result;
+    return ES3Utils::buildPassData(layer, *framebuffers, width, height, shaders.hasMixFramesPrefix);
 }
 
 } //namespace libretrodroid

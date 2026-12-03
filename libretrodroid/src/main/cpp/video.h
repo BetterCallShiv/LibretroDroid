@@ -21,6 +21,8 @@
 #include <GLES2/gl2.h>
 #include <optional>
 #include <array>
+#include <atomic>
+#include <mutex>
 
 #include "renderers/renderer.h"
 #include "shadermanager.h"
@@ -49,8 +51,12 @@ public:
         GLint gvCoordinateHandle = 0;
         GLint gTextureHandle = 0;
         GLint gPreviousPassTextureHandle = 0;
+        GLint gPrevFrameTextureHandle = -1;
         GLint gScreenDensityHandle = 0;
         GLint gTextureSizeHandle = 0;
+        GLint gOutputSizeHandle = -1;
+        GLint gPreviousPassSizeHandle = -1;
+        GLint gFrameCountHandle = -1;
     };
 
     Video(
@@ -88,6 +94,7 @@ public:
     }
 
 private:
+    ShaderManager::Chain resolveShaders(const ShaderManager::Config& config) const;
     void updateProgram();
 
     float getScreenDensity();
@@ -101,9 +108,12 @@ private:
         ShaderManager::Type::SHADER_DEFAULT
     };
     std::optional<ShaderManager::Config> loadedShaderType = std::nullopt;
+    std::mutex shaderConfigMutex;
 
-    bool isDirty = false;
+    std::atomic<bool> isDirty { false };
     bool skipDuplicateFrames = false;
+    bool supportsMultiPass = false;
+    unsigned int frameCount = 0;
 
     std::vector<ShaderChainEntry> shadersChain;
 

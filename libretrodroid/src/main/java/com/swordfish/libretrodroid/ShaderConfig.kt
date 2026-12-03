@@ -23,6 +23,22 @@ sealed interface ShaderConfig {
     object CRT : ShaderConfig
     object LCD : ShaderConfig
     object Sharp : ShaderConfig
+    object AANN : ShaderConfig
+    object PixelAA : ShaderConfig
+    object Smuberstep : ShaderConfig
+    object Pixellate : ShaderConfig
+    object SharpBilinear : ShaderConfig
+    object ZFastCRT : ShaderConfig
+    object FakeCRTGeom : ShaderConfig
+    object CRTGeom : ShaderConfig
+    object DOT : ShaderConfig
+    object LCDGridV2 : ShaderConfig
+    object RetroV2 : ShaderConfig
+    object SuperEagle : ShaderConfig
+    object SABR : ShaderConfig
+    object MixFrames : ShaderConfig
+
+    data class WithMotionBlur(val base: ShaderConfig) : ShaderConfig
 
     data class CUT(
         val useDynamicBlend: Boolean = true,

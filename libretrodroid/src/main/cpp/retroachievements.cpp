@@ -815,6 +815,10 @@ void RetroAchievementsManager::init(JavaVM* vm, jobject listener, const std::str
 
     destroy();
 
+    if (username.empty() && token.empty() && listener == nullptr) {
+        return;
+    }
+
     m_jvm = vm;
     JNIEnv* env = getEnv();
     if (env && listener) {

@@ -32,13 +32,17 @@ public:
     struct PassData {
         std::optional<unsigned int> framebuffer = std::nullopt;
         std::optional<unsigned int> texture = std::nullopt;
+        std::optional<unsigned int> sourceTexture = std::nullopt;
         std::optional<unsigned int> width = std::nullopt;
         std::optional<unsigned int> height = std::nullopt;
+        std::optional<unsigned int> inputWidth = std::nullopt;
+        std::optional<unsigned int> inputHeight = std::nullopt;
     };
 
 public:
     virtual uintptr_t getFramebuffer() = 0;
     virtual uintptr_t getTexture() = 0;
+    virtual uintptr_t getPreviousTexture() { return getTexture(); }
     virtual void updateRenderedResolution(unsigned width, unsigned height) = 0;
     virtual void setPixelFormat(int pixelFormat) = 0;
     virtual void onNewFrame(const void *data, unsigned width, unsigned height, size_t pitch);
@@ -49,7 +53,7 @@ public:
     virtual ~Renderer() = default;
 
 public:
-    std::pair<int, int> lastFrameSize;
+    std::pair<int, int> lastFrameSize { 0, 0 };
 };
 
 }

@@ -37,6 +37,22 @@ public class LibretroDroid {
     public static final int SHADER_UPSCALE_CUT = 4;
     public static final int SHADER_UPSCALE_CUT2 = 5;
     public static final int SHADER_UPSCALE_CUT3 = 6;
+    public static final int SHADER_AANN = 7;
+    public static final int SHADER_PIXEL_AA = 8;
+    public static final int SHADER_SMUBERSTEP = 9;
+    public static final int SHADER_PIXELLATE = 10;
+    public static final int SHADER_SHARP_BILINEAR = 11;
+    public static final int SHADER_ZFAST_CRT = 12;
+    public static final int SHADER_FAKE_CRT_GEOM = 13;
+    public static final int SHADER_CRT_GEOM = 14;
+    public static final int SHADER_DOT = 15;
+    public static final int SHADER_LCD_GRID_V2 = 16;
+    public static final int SHADER_RETRO_V2 = 17;
+    public static final int SHADER_SUPEREAGLE = 18;
+    public static final int SHADER_SABR = 19;
+    public static final int SHADER_MIX_FRAMES = 20;
+
+    public static final String SHADER_PARAM_MIX_FRAMES = "MIX_FRAMES";
 
     public static final String SHADER_UPSCALE_CUT_PARAM_USE_DYNAMIC_BLEND = "USE_DYNAMIC_BLEND";
     public static final String SHADER_UPSCALE_CUT_PARAM_BLEND_MIN_CONTRAST_EDGE = "BLEND_MIN_CONTRAST_EDGE";

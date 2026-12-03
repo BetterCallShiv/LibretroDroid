@@ -131,4 +131,36 @@ std::unique_ptr<ES3Utils::Framebuffers> ES3Utils::buildShaderPasses(
     return result;
 }
 
+Renderer::PassData ES3Utils::buildPassData(
+    unsigned int layer,
+    const Framebuffers& framebuffers,
+    unsigned int baseWidth,
+    unsigned int baseHeight,
+    bool hasMixFramesPrefix
+) {
+    Renderer::PassData result;
+
+    if (layer < framebuffers.size()) {
+        result.framebuffer = framebuffers.at(layer)->framebuffer;
+        result.width = framebuffers.at(layer)->width;
+        result.height = framebuffers.at(layer)->height;
+    }
+
+    if (layer == 0) {
+        if (baseWidth > 0 && baseHeight > 0) {
+            result.inputWidth = baseWidth;
+            result.inputHeight = baseHeight;
+        }
+    } else if (layer < framebuffers.size() + 1) {
+        result.texture = framebuffers.at(layer - 1)->texture;
+        result.inputWidth = framebuffers.at(layer - 1)->width;
+        result.inputHeight = framebuffers.at(layer - 1)->height;
+        if (hasMixFramesPrefix && !framebuffers.empty()) {
+            result.sourceTexture = framebuffers.at(0)->texture;
+        }
+    }
+
+    return result;
+}
+
 } //namespace libretrodroid

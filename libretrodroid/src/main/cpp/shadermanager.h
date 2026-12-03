@@ -38,6 +38,8 @@ public:
     struct Chain {
         std::vector<Pass> passes;
         bool linearTexture;
+        bool usesPrevFrame = false;
+        bool hasMixFramesPrefix = false;
 
         bool operator==(const ShaderManager::Chain &other) const;
         bool operator!=(const ShaderManager::Chain &other) const;
@@ -51,6 +53,20 @@ public:
         SHADER_UPSCALE_CUT = 4,
         SHADER_UPSCALE_CUT2 = 5,
         SHADER_UPSCALE_CUT3 = 6,
+        SHADER_AANN = 7,
+        SHADER_PIXEL_AA = 8,
+        SHADER_SMUBERSTEP = 9,
+        SHADER_PIXELLATE = 10,
+        SHADER_SHARP_BILINEAR = 11,
+        SHADER_ZFAST_CRT = 12,
+        SHADER_FAKE_CRT_GEOM = 13,
+        SHADER_CRT_GEOM = 14,
+        SHADER_DOT = 15,
+        SHADER_LCD_GRID_V2 = 16,
+        SHADER_RETRO_V2 = 17,
+        SHADER_SUPEREAGLE = 18,
+        SHADER_SABR = 19,
+        SHADER_MIX_FRAMES = 20,
     };
 
     struct Config {
@@ -69,6 +85,22 @@ private:
     static const std::string defaultSharpFragment;
     static const std::string crtShaderFragment;
     static const std::string lcdShaderFragment;
+
+    static const std::string phase1TexVertex;
+    static const std::string aannFragment;
+    static const std::string pixelAAFragment;
+    static const std::string smuberstepFragment;
+    static const std::string pixellateFragment;
+    static const std::string sharpBilinearFragment;
+    static const std::string zfastCrtFragment;
+    static const std::string fakeCrtGeomFragment;
+    static const std::string crtGeomFragment;
+    static const std::string dotFragment;
+    static const std::string lcdGridV2Fragment;
+    static const std::string retroV2Fragment;
+    static const std::string superEagleFragment;
+    static const std::string sabrFragment;
+    static const std::string mixFramesFragment;
 
     static const std::unordered_map<std::string, std::string> cutUpscaleParams;
     static const std::string cutUpscaleVertex;
@@ -89,6 +121,8 @@ private:
     static const std::string cut3UpscalePass2Fragment;
 
 private:
+    static Chain getBaseShaderChain(const Config& config);
+
     static std::string buildDefines(
         std::unordered_map<std::string, std::string> baseParams,
         std::unordered_map<std::string, std::string> customParams

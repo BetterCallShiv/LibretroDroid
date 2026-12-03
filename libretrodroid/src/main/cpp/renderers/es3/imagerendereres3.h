@@ -35,6 +35,7 @@ class ImageRendererES3: public Renderer {
 public:
     explicit ImageRendererES3();
     uintptr_t getTexture() override;
+    uintptr_t getPreviousTexture() override;
     uintptr_t getFramebuffer() override;
     void onNewFrame(const void *data, unsigned width, unsigned height, size_t pitch) override;
     void setPixelFormat(int pixelFormat) override;
@@ -48,6 +49,8 @@ public:
 
 private:
     void initializeTextures(unsigned int width, unsigned int height);
+    void updateTextureParameters();
+    void rebuildShaderPasses(unsigned int width, unsigned int height);
     void applyGLSwizzle(int r, int g, int b, int a);
     void convertDataFrom0RGB1555(const void *data, unsigned int width, unsigned int height, size_t pitch) const;
 
@@ -59,9 +62,13 @@ private:
     unsigned int glInternalFormat = 0;
     unsigned int glFormat = 0;
 
-    bool isDirty = true;
+    bool texturesDirty = true;
+    bool passesDirty = true;
+    bool hasValidFrame = false;
+    bool hasPreviousFrame = false;
 
-    unsigned int currentTexture = 0;
+    unsigned int textures[2] = { 0, 0 };
+    unsigned int currentIndex = 0;
 
     ShaderManager::Chain shaders;
     std::unique_ptr<ES3Utils::Framebuffers> framebuffers = std::make_unique<ES3Utils::Framebuffers>();
