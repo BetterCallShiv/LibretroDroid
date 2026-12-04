@@ -634,6 +634,59 @@ JNIEXPORT void JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_setFrameSp
     LibretroDroid::getInstance().setFrameSpeed(speed);
 }
 
+JNIEXPORT void JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_configureRewind(
+    JNIEnv* env,
+    jclass obj,
+    jboolean enabled,
+    jint maxMemoryMB,
+    jint intervalFrames,
+    jint maxSingleStateMB
+) {
+    LibretroDroid::getInstance().configureRewind(
+        enabled == JNI_TRUE,
+        maxMemoryMB,
+        intervalFrames,
+        maxSingleStateMB
+    );
+}
+
+JNIEXPORT void JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_setRewinding(
+    JNIEnv* env,
+    jclass obj,
+    jboolean active,
+    jint speed
+) {
+    LibretroDroid::getInstance().setRewinding(active == JNI_TRUE, static_cast<unsigned int>(std::max(1, speed)));
+}
+
+JNIEXPORT jboolean JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_isRewinding(
+    JNIEnv* env,
+    jclass obj
+) {
+    return LibretroDroid::getInstance().isRewinding() ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_canRewind(
+    JNIEnv* env,
+    jclass obj
+) {
+    return LibretroDroid::getInstance().canRewind() ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jfloat JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_getRewindBufferUsage(
+    JNIEnv* env,
+    jclass obj
+) {
+    return LibretroDroid::getInstance().getRewindBufferUsage();
+}
+
+JNIEXPORT void JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_clearRewindBuffer(
+    JNIEnv* env,
+    jclass obj
+) {
+    LibretroDroid::getInstance().clearRewindBuffer();
+}
+
 JNIEXPORT void JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_setAudioEnabled(
     JNIEnv* env,
     jclass obj,

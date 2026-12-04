@@ -74,6 +74,9 @@ size_t LibretroDroid::callback_set_audio_sample_batch(const int16_t *data, size_
 }
 
 void LibretroDroid::queueSingleAudioSample(int16_t left, int16_t right) {
+    if (suppressAudioCallback) {
+        return;
+    }
     singleSampleBuffer[singleSampleFrames * 2] = left;
     singleSampleBuffer[singleSampleFrames * 2 + 1] = right;
     singleSampleFrames++;
@@ -117,6 +120,14 @@ void LibretroDroid::resetGlobalVariables() {
     fpsSync = nullptr;
     input = nullptr;
     rumble = nullptr;
+    rewindBuffer.clear();
+    rewindCaptureScratch.clear();
+    rewindRestoreScratch.clear();
+    rewinding.store(false, std::memory_order_release);
+    hasRewindStates.store(false, std::memory_order_release);
+    rewindBufferUsage.store(0.0f, std::memory_order_release);
+    suppressInputCallback.store(false, std::memory_order_release);
+    suppressAudioCallback = false;
     singleSampleFrames = 0;
     currentContentFps = 60.0;
     currentCoreSampleRate = 48000.0;
@@ -149,6 +160,9 @@ void LibretroDroid::changeDisk(unsigned int index) {
         Environment::getInstance().getRetroDiskControlCallback()->set_eject_state(true);
         Environment::getInstance().getRetroDiskControlCallback()->set_image_index((unsigned) index);
         Environment::getInstance().getRetroDiskControlCallback()->set_eject_state(false);
+        rewindBuffer.clear();
+        hasRewindStates.store(false, std::memory_order_release);
+        rewindBufferUsage.store(0.0f, std::memory_order_release);
     }
 }
 
@@ -171,7 +185,17 @@ void LibretroDroid::setControllerType(unsigned int port, unsigned int type) {
 bool LibretroDroid::unserializeState(int8_t *data, size_t size) {
     std::lock_guard<std::mutex> lock(coreLock);
 
-    return core->retro_unserialize(data, size);
+    bool ok = core->retro_unserialize(data, size);
+    if (ok) {
+        rewindBuffer.clear();
+        rewinding.store(false, std::memory_order_release);
+        hasRewindStates.store(false, std::memory_order_release);
+        rewindBufferUsage.store(0.0f, std::memory_order_release);
+        if (audio) {
+            audio->setMuted(false);
+        }
+    }
+    return ok;
 }
 
 jboolean LibretroDroid::unserializeMemory(unsigned id, int8_t* data, size_t size) {
@@ -470,6 +494,15 @@ void LibretroDroid::destroy() {
 
     RetroAchievementsManager::getInstance().destroy();
 
+    rewindBuffer.clear();
+    std::vector<uint8_t>().swap(rewindCaptureScratch);
+    std::vector<uint8_t>().swap(rewindRestoreScratch);
+    rewinding.store(false, std::memory_order_release);
+    hasRewindStates.store(false, std::memory_order_release);
+    rewindBufferUsage.store(0.0f, std::memory_order_release);
+    suppressInputCallback.store(false, std::memory_order_release);
+    suppressAudioCallback = false;
+
     video = nullptr;
     core = nullptr;
     rumble = nullptr;
@@ -493,7 +526,11 @@ void LibretroDroid::resume() {
 
 void LibretroDroid::pause() {
     LOGD("Performing libretrodroid pause");
-    audio->stop();
+    rewinding.store(false, std::memory_order_release);
+    if (audio) {
+        audio->setMuted(false);
+        audio->stop();
+    }
     singleSampleFrames = 0;
 
     RetroAchievementsManager::getInstance().idle();
@@ -520,11 +557,77 @@ void LibretroDroid::step() {
         }
     }
 
-    for (size_t i = 0; i < frames * frameSpeed; i++) {
-        core->retro_run();
-        RetroAchievementsManager::getInstance().doFrame();
+    bool isCurrentlyRewinding =
+        rewinding.load(std::memory_order_acquire) &&
+        rewindBuffer.isEnabled() &&
+        !RetroAchievementsManager::getInstance().isHardcoreEnabled();
+
+    bool renderedDuplicateRewindFrame = false;
+    if (isCurrentlyRewinding && rewindBuffer.canPop()) {
+        if (audio) {
+            audio->setMuted(true);
+        }
+        bool popped = false;
+        if (frames > 0) {
+            popped = rewindBuffer.stepBackward(
+                frames,
+                rewindSpeed.load(std::memory_order_acquire),
+                rewindRestoreScratch
+            );
+        }
+        if (popped) {
+            if (core->retro_unserialize(rewindRestoreScratch.data(), rewindRestoreScratch.size())) {
+                suppressInputCallback.store(true, std::memory_order_release);
+                suppressAudioCallback = true;
+                singleSampleFrames = 0;
+                core->retro_run();
+                singleSampleFrames = 0;
+                suppressAudioCallback = false;
+                suppressInputCallback.store(false, std::memory_order_release);
+            } else {
+                rewindBuffer.clear();
+                rewinding.store(false, std::memory_order_release);
+                if (audio) {
+                    audio->setMuted(false);
+                }
+                renderedDuplicateRewindFrame = true;
+            }
+        } else {
+            renderedDuplicateRewindFrame = true;
+        }
+        if (!rewindBuffer.canPop()) {
+            rewinding.store(false, std::memory_order_release);
+            if (audio) {
+                audio->setMuted(false);
+            }
+        }
+    } else {
+        if (rewinding.load(std::memory_order_acquire)) {
+            rewinding.store(false, std::memory_order_release);
+        }
+        if (audio) {
+            audio->setMuted(false);
+        }
+        for (size_t i = 0; i < frames * frameSpeed; i++) {
+            core->retro_run();
+            RetroAchievementsManager::getInstance().doFrame();
+        }
+        flushSingleAudioSamples();
+
+        if (rewindBuffer.isEnabled() && !RetroAchievementsManager::getInstance().isHardcoreEnabled()) {
+            size_t serializeSize = core->retro_serialize_size();
+            if (rewindBuffer.shouldCaptureNextFrame(serializeSize)) {
+                if (rewindCaptureScratch.size() != serializeSize) {
+                    rewindCaptureScratch.resize(serializeSize);
+                }
+                if (core->retro_serialize(rewindCaptureScratch.data(), serializeSize)) {
+                    rewindBuffer.captureState(serializeSize, rewindCaptureScratch.data());
+                }
+            }
+        }
     }
-    flushSingleAudioSamples();
+    hasRewindStates.store(rewindBuffer.canPop(), std::memory_order_release);
+    rewindBufferUsage.store(rewindBuffer.getUsageRatio(), std::memory_order_release);
 
     if (Environment::getInstance().isSystemAVTimingUpdated()) {
         double newFps = Environment::getInstance().getSystemAVTimingFps();
@@ -547,8 +650,8 @@ void LibretroDroid::step() {
         }
     }
 
-    if (video && (frames == 0 || !video->rendersInVideoCallback())) {
-        video->renderFrame(frames == 0);
+    if (video && (frames == 0 || renderedDuplicateRewindFrame || !video->rendersInVideoCallback())) {
+        video->renderFrame(frames == 0 || renderedDuplicateRewindFrame);
     }
 
     if (fpsSync) {
@@ -632,6 +735,58 @@ void LibretroDroid::setFrameSpeed(unsigned int speed) {
     updateAudioSampleRateMultiplier();
 }
 
+void LibretroDroid::configureRewind(bool enabled, int maxMemoryMB, int intervalFrames, int maxSingleStateMB) {
+    std::lock_guard<std::mutex> lock(coreLock);
+    size_t maxBytes = static_cast<size_t>(std::max(maxMemoryMB, 4)) * 1024u * 1024u;
+    size_t maxStateBytes = static_cast<size_t>(std::max(maxSingleStateMB, 1)) * 1024u * 1024u;
+    unsigned int interval = static_cast<unsigned int>(std::max(intervalFrames, 1));
+    bool effectiveEnabled = enabled && !RetroAchievementsManager::getInstance().isHardcoreEnabled();
+    rewindBuffer.configure(effectiveEnabled, maxBytes, interval, maxStateBytes);
+    if (!effectiveEnabled) {
+        rewinding.store(false, std::memory_order_release);
+        if (audio) {
+            audio->setMuted(false);
+        }
+    }
+    hasRewindStates.store(rewindBuffer.canPop(), std::memory_order_release);
+    rewindBufferUsage.store(rewindBuffer.getUsageRatio(), std::memory_order_release);
+}
+
+void LibretroDroid::setRewinding(bool active, unsigned int speed) {
+    rewindSpeed.store(std::max(speed, 1u), std::memory_order_release);
+    bool canEngage =
+        active &&
+        rewindBuffer.isEnabled() &&
+        hasRewindStates.load(std::memory_order_acquire) &&
+        !RetroAchievementsManager::getInstance().isHardcoreEnabled();
+    rewinding.store(canEngage, std::memory_order_release);
+}
+
+bool LibretroDroid::isRewinding() const {
+    return rewinding.load(std::memory_order_acquire);
+}
+
+bool LibretroDroid::canRewind() const {
+    return rewindBuffer.isEnabled() &&
+        hasRewindStates.load(std::memory_order_acquire) &&
+        !RetroAchievementsManager::getInstance().isHardcoreEnabled();
+}
+
+float LibretroDroid::getRewindBufferUsage() const {
+    return rewindBufferUsage.load(std::memory_order_acquire);
+}
+
+void LibretroDroid::clearRewindBuffer() {
+    std::lock_guard<std::mutex> lock(coreLock);
+    rewindBuffer.clear();
+    rewinding.store(false, std::memory_order_release);
+    hasRewindStates.store(false, std::memory_order_release);
+    rewindBufferUsage.store(0.0f, std::memory_order_release);
+    if (audio) {
+        audio->setMuted(false);
+    }
+}
+
 void LibretroDroid::setAudioEnabled(bool enabled) {
     audioEnabled = enabled;
 }
@@ -675,6 +830,9 @@ void LibretroDroid::handleVideoRefresh(
 }
 
 size_t LibretroDroid::handleAudioCallback(const int16_t *data, size_t frames) {
+    if (suppressAudioCallback) {
+        return frames;
+    }
     if (audio && audioEnabled) {
         audio->write(data, frames);
     }
@@ -687,7 +845,7 @@ int16_t LibretroDroid::handleSetInputState(
     unsigned int index,
     unsigned int id
 ) {
-    if (input) {
+    if (input && !suppressInputCallback.load(std::memory_order_acquire)) {
         return input->getInputState(port, device, index, id);
     }
     return 0;
@@ -705,6 +863,13 @@ void LibretroDroid::reset() {
 
     core->retro_reset();
     RetroAchievementsManager::getInstance().reset();
+    rewindBuffer.clear();
+    rewinding.store(false, std::memory_order_release);
+    hasRewindStates.store(false, std::memory_order_release);
+    rewindBufferUsage.store(0.0f, std::memory_order_release);
+    if (audio) {
+        audio->setMuted(false);
+    }
 }
 
 bool LibretroDroid::canSerializeState() {

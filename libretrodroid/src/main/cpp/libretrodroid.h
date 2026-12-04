@@ -22,6 +22,7 @@
 
 #include <EGL/egl.h>
 
+#include <atomic>
 #include <array>
 #include <string>
 #include <vector>
@@ -36,6 +37,7 @@
 #include "video.h"
 #include "renderers/renderer.h"
 #include "fpssync.h"
+#include "rewindbuffer.h"
 #include "input.h"
 #include "rumble.h"
 #include "shadermanager.h"
@@ -137,6 +139,12 @@ public:
     void handleRumbleUpdates(const std::function<void(int, float, float)> &handler);
 
     void setFrameSpeed(unsigned int speed);
+    void configureRewind(bool enabled, int maxMemoryMB, int intervalFrames, int maxSingleStateMB);
+    void setRewinding(bool active, unsigned int speed);
+    bool isRewinding() const;
+    bool canRewind() const;
+    float getRewindBufferUsage() const;
+    void clearRewindBuffer();
 
     void setAudioEnabled(bool enabled);
 
@@ -173,6 +181,12 @@ protected:
 
 private:
     unsigned int frameSpeed = 1;
+    std::atomic<bool> rewinding { false };
+    std::atomic<unsigned int> rewindSpeed { 1 };
+    std::atomic<bool> hasRewindStates { false };
+    std::atomic<float> rewindBufferUsage { 0.0f };
+    std::atomic<bool> suppressInputCallback { false };
+    bool suppressAudioCallback = false;
     bool audioEnabled = true;
     bool preferLowLatencyAudio = false;
     bool rumbleEnabled = false;
@@ -207,6 +221,9 @@ private:
     std::unique_ptr<FPSSync> fpsSync;
     std::unique_ptr<Input> input;
     std::unique_ptr<Rumble> rumble;
+    RewindBuffer rewindBuffer;
+    std::vector<uint8_t> rewindCaptureScratch;
+    std::vector<uint8_t> rewindRestoreScratch;
 };
 
 } //namespace libretrodroid

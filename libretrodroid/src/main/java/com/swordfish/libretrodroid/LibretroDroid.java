@@ -127,6 +127,12 @@ public class LibretroDroid {
 
     public static native void setRumbleEnabled(boolean enabled);
     public static native void setFrameSpeed(int speed);
+    public static native void configureRewind(boolean enabled, int maxMemoryMB, int intervalFrames, int maxSingleStateMB);
+    public static native void setRewinding(boolean active, int speed);
+    public static native boolean isRewinding();
+    public static native boolean canRewind();
+    public static native float getRewindBufferUsage();
+    public static native void clearRewindBuffer();
     public static native void setAudioEnabled(boolean enabled);
     public static native void updateRefreshRate(float refreshRate);
     public static native void setShaderConfig(GLRetroShader shader);

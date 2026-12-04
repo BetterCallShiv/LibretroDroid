@@ -166,6 +166,14 @@ void Audio::setPlaybackSpeed(const double newPlaybackSpeed) {
     playbackSpeed.store(newPlaybackSpeed, std::memory_order_relaxed);
 }
 
+void Audio::setMuted(bool newMuted) {
+    bool prev = muted.exchange(newMuted, std::memory_order_acq_rel);
+    if (prev && !newMuted) {
+        prebuffering.store(true, std::memory_order_release);
+        resetPending.store(true, std::memory_order_release);
+    }
+}
+
 oboe::DataCallbackResult Audio::onAudioReady(oboe::AudioStream *oboeStream, void *audioData, int32_t numFrames) {
     if (numFrames <= 0) {
         return oboe::DataCallbackResult::Continue;
@@ -182,7 +190,10 @@ oboe::DataCallbackResult Audio::onAudioReady(oboe::AudioStream *oboeStream, void
     lastCallbackTimeNs.store(nowNs, std::memory_order_release);
 
     auto outputArray = reinterpret_cast<int16_t *>(audioData);
-    if (!fifoBuffer) {
+    if (muted.load(std::memory_order_acquire) || !fifoBuffer) {
+        if (fifoBuffer) {
+            fifoBuffer->setReadCounter(fifoBuffer->getWriteCounter());
+        }
         std::memset(outputArray, 0, static_cast<size_t>(numFrames) * 2 * sizeof(int16_t));
         return oboe::DataCallbackResult::Continue;
     }

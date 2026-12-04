@@ -59,6 +59,7 @@ public:
 public:
     void write(const int16_t *data, size_t frames);
     void setPlaybackSpeed(const double newPlaybackSpeed);
+    void setMuted(bool muted);
 
 private:
     static int32_t roundToEven(int32_t x);
@@ -88,6 +89,7 @@ private:
     std::atomic<double> playbackSpeed { 1.0 };
     std::atomic<bool> prebuffering { true };
     std::atomic<bool> resetPending { true };
+    std::atomic<bool> muted { false };
 
     static constexpr int64_t CALLBACK_STALL_THRESHOLD_NS = 80000000LL;
 

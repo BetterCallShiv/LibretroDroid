@@ -98,6 +98,8 @@ add_library(libretrodroid SHARED
         resamplers/sincresampler.cpp
         fpssync.h
         fpssync.cpp
+        rewindbuffer.h
+        rewindbuffer.cpp
         environment.h
         environment.cpp
         input.h

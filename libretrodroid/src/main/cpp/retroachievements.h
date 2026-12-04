@@ -1,6 +1,7 @@
 #ifndef LIBRETRODROID_RETROACHIEVEMENTS_H
 #define LIBRETRODROID_RETROACHIEVEMENTS_H
 
+#include <atomic>
 #include <jni.h>
 #include <string>
 #include <unordered_map>
@@ -54,6 +55,7 @@ public:
     void notifyGameLoadFailed(const std::string& error);
 
     bool isInitialized() const { return m_initialized; }
+    bool isHardcoreEnabled() const { return m_hardcore.load(std::memory_order_acquire); }
 
 private:
     RetroAchievementsManager();
@@ -74,6 +76,7 @@ private:
 
     std::recursive_mutex m_mutex;
     bool m_initialized = false;
+    std::atomic<bool> m_hardcore { false };
     uint32_t m_console_id = 0;
     int64_t m_next_request_id = 0;
     std::unordered_map<int64_t, PendingRequest> m_pending_requests;

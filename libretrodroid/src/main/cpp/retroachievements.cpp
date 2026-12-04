@@ -833,6 +833,7 @@ void RetroAchievementsManager::init(JavaVM* vm, jobject listener, const std::str
 
     rc_client_set_userdata(m_client, this);
     rc_client_set_event_handler(m_client, &rc_client_event_handler_bridge);
+    m_hardcore.store(hardcore, std::memory_order_release);
     rc_client_set_hardcore_enabled(m_client, hardcore ? 1 : 0);
 
     m_initialized = true;
@@ -1015,6 +1016,7 @@ void RetroAchievementsManager::destroy() {
 
     m_pending_requests.clear();
     m_initialized = false;
+    m_hardcore.store(false, std::memory_order_release);
     m_console_id = 0;
 }
 

@@ -347,6 +347,30 @@ class GLRetroView(
         LibretroDroid.reset()
     }
 
+    fun configureRewind(
+        enabled: Boolean,
+        maxMemoryMB: Int = 64,
+        intervalFrames: Int = 1,
+        maxSingleStateMB: Int = 16,
+        useEmulationThread: Boolean = true,
+    ) = runOnEmulationThread(useEmulationThread) {
+        LibretroDroid.configureRewind(enabled, maxMemoryMB, intervalFrames, maxSingleStateMB)
+    }
+
+    fun setRewinding(active: Boolean, speed: Int = 1) {
+        LibretroDroid.setRewinding(active, speed)
+    }
+
+    fun isRewinding(): Boolean = LibretroDroid.isRewinding()
+
+    fun canRewind(): Boolean = LibretroDroid.canRewind()
+
+    fun getRewindBufferUsage(): Float = LibretroDroid.getRewindBufferUsage()
+
+    fun clearRewindBuffer(useEmulationThread: Boolean = true) = runOnEmulationThread(useEmulationThread) {
+        LibretroDroid.clearRewindBuffer()
+    }
+
     fun getGLRetroEvents(): Flow<GLRetroEvents> {
         return retroGLEventsSubject
     }
