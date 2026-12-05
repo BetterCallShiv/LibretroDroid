@@ -202,6 +202,11 @@ public class LibretroDroid {
         String fileName
     );
 
+    public static native String generateRetroAchievementsHashFromVirtualFiles(
+        int consoleId,
+        List<DetachedVirtualFile> virtualFiles
+    );
+
     public static native void sendRetroAchievementsServerResponse(
         long requestId,
         int statusCode,

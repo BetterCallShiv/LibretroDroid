@@ -831,6 +831,44 @@ JNIEXPORT jstring JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_generat
     return env->NewStringUTF(hash.c_str());
 }
 
+JNIEXPORT jstring JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_generateRetroAchievementsHashFromVirtualFiles(
+    JNIEnv* env,
+    jclass obj,
+    jint jConsoleId,
+    jobject virtualFileList
+) {
+    jclass detachedClass = env->FindClass("com/swordfish/libretrodroid/DetachedVirtualFile");
+    if (!detachedClass || !virtualFileList) {
+        return env->NewStringUTF("");
+    }
+    jmethodID getVirtualFileMethodID = env->GetMethodID(
+        detachedClass,
+        "getVirtualPath",
+        "()Ljava/lang/String;"
+    );
+    jmethodID getFileDescriptorMethodID = env->GetMethodID(
+        detachedClass,
+        "getFileDescriptor",
+        "()I"
+    );
+
+    std::vector<VFSFile> virtualFiles;
+    JavaUtils::forEachOnJavaIterable(env, virtualFileList, [&](jobject item) {
+        JniString virtualFileName(
+            env,
+            (jstring) env->CallObjectMethod(item, getVirtualFileMethodID)
+        );
+        int fileDescriptor = env->CallIntMethod(item, getFileDescriptorMethodID);
+        virtualFiles.emplace_back(VFSFile(virtualFileName.stdString(), fileDescriptor));
+    });
+
+    std::string hash = RetroAchievementsManager::getInstance().generateHashFromVirtualFiles(
+        (uint32_t) jConsoleId,
+        std::move(virtualFiles)
+    );
+    return env->NewStringUTF(hash.c_str());
+}
+
 JNIEXPORT void JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_sendRetroAchievementsServerResponse(
     JNIEnv* env,
     jclass obj,

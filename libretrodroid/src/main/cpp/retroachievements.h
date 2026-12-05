@@ -5,8 +5,11 @@
 #include <jni.h>
 #include <string>
 #include <unordered_map>
+#include <vector>
 #include <mutex>
 #include <cstdint>
+
+#include "vfs/vfsfile.h"
 
 extern "C" {
 #include "rc_client.h"
@@ -33,6 +36,7 @@ public:
     void loadGame(uint32_t consoleId, const std::string& hash, const std::string& gamePath, const uint8_t* buffer = nullptr, size_t bufferSize = 0);
     std::string generateHash(uint32_t consoleId, const std::string& gamePath, const uint8_t* buffer = nullptr, size_t bufferSize = 0);
     std::string generateHashFromFd(uint32_t consoleId, int fd, const std::string& fileName);
+    std::string generateHashFromVirtualFiles(uint32_t consoleId, std::vector<VFSFile> virtualFiles);
     void onGameLoadedInCore();
     void doFrame();
     void idle();
@@ -62,6 +66,7 @@ private:
     ~RetroAchievementsManager();
 
     void initMemory(uint32_t consoleId);
+    void ensureMemoryInitialized();
     JNIEnv* getEnv();
 
     struct PendingRequest {
@@ -76,6 +81,7 @@ private:
 
     std::recursive_mutex m_mutex;
     bool m_initialized = false;
+    bool m_memory_initialized = false;
     std::atomic<bool> m_hardcore { false };
     uint32_t m_console_id = 0;
     int64_t m_next_request_id = 0;

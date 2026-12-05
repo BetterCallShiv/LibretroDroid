@@ -728,6 +728,21 @@ struct ScopedTempVfsFile {
     }
 };
 
+struct ScopedTempVfsBatch {
+    std::vector<std::string> paths;
+
+    void add(std::string path, int ownedFd) {
+        VFS::getInstance().registerTempFile(VFSFile(path, ownedFd));
+        paths.push_back(std::move(path));
+    }
+
+    ~ScopedTempVfsBatch() {
+        for (auto it = paths.rbegin(); it != paths.rend(); ++it) {
+            VFS::getInstance().unregisterTempFile(*it);
+        }
+    }
+};
+
 } // namespace
 
 static uint32_t rc_client_read_memory_bridge(uint32_t address, uint8_t* buffer, uint32_t num_bytes, rc_client_t* client) {
@@ -833,10 +848,12 @@ void RetroAchievementsManager::init(JavaVM* vm, jobject listener, const std::str
 
     rc_client_set_userdata(m_client, this);
     rc_client_set_event_handler(m_client, &rc_client_event_handler_bridge);
+    rc_client_set_allow_background_memory_reads(m_client, 0);
     m_hardcore.store(hardcore, std::memory_order_release);
     rc_client_set_hardcore_enabled(m_client, hardcore ? 1 : 0);
 
     m_initialized = true;
+    m_memory_initialized = false;
 
     if (!username.empty() && !token.empty()) {
         m_client->user.username = rc_buffer_strcpy(&m_client->state.buffer, username.c_str());
@@ -947,6 +964,46 @@ std::string RetroAchievementsManager::generateHashFromFd(uint32_t consoleId, int
     return generateHash(consoleId, tempFile.path);
 }
 
+std::string RetroAchievementsManager::generateHashFromVirtualFiles(uint32_t consoleId, std::vector<VFSFile> virtualFiles) {
+    ensureHashSupportInitialized();
+
+    if (virtualFiles.empty()) {
+        return "";
+    }
+
+    static std::atomic<uint64_t> tempBatchCounter{0};
+    const uint64_t uniqueId = ++tempBatchCounter;
+    const std::string virtualRoot = "/virtual/ra/batch/" + std::to_string(uniqueId) + "/";
+
+    ScopedTempVfsBatch batch;
+    std::string primaryVirtualPath;
+
+    for (auto& vf : virtualFiles) {
+        std::string baseName = vf.getFileName();
+        const size_t slashPos = baseName.find_last_of("/\\");
+        if (slashPos != std::string::npos) {
+            baseName = baseName.substr(slashPos + 1);
+        }
+        if (baseName.empty()) {
+            baseName = "rom";
+        }
+        const int dupFd = dup(vf.getFD());
+        if (dupFd < 0) {
+            continue;
+        }
+        std::string virtualPath = virtualRoot + baseName;
+        if (primaryVirtualPath.empty()) {
+            primaryVirtualPath = virtualPath;
+        }
+        batch.add(std::move(virtualPath), dupFd);
+    }
+
+    if (primaryVirtualPath.empty()) {
+        return "";
+    }
+    return generateHash(consoleId, primaryVirtualPath);
+}
+
 void RetroAchievementsManager::loadGame(uint32_t consoleId, const std::string& hash, const std::string& gamePath, const uint8_t* buffer, size_t bufferSize) {
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
     if (!m_client) {
@@ -955,6 +1012,8 @@ void RetroAchievementsManager::loadGame(uint32_t consoleId, const std::string& h
     }
 
     m_console_id = consoleId;
+    m_memory_initialized = false;
+    rc_libretro_memory_destroy(&m_memory_regions);
 
     std::string finalHash = hash;
     if (finalHash.empty()) {
@@ -969,28 +1028,41 @@ void RetroAchievementsManager::loadGame(uint32_t consoleId, const std::string& h
     }
 }
 
+void RetroAchievementsManager::ensureMemoryInitialized() {
+    if (m_memory_initialized || m_console_id == 0 || !LibretroDroid::getInstance().isGameLoaded()) {
+        return;
+    }
+    initMemory(m_console_id);
+    m_memory_initialized = true;
+}
+
 void RetroAchievementsManager::onGameLoadedInCore() {
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
-    if (m_console_id != 0) {
-        initMemory(m_console_id);
-    }
+    m_memory_initialized = false;
+    rc_libretro_memory_destroy(&m_memory_regions);
+    ensureMemoryInitialized();
 }
 
 void RetroAchievementsManager::doFrame() {
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
-    if (m_client && rc_client_is_game_loaded(m_client)) {
-        if (m_memory_regions.count == 0 && m_console_id != 0) {
-            initMemory(m_console_id);
-        }
+    if (!m_client) {
+        return;
+    }
+    ensureMemoryInitialized();
+    if (rc_client_is_game_loaded(m_client)) {
         rc_client_do_frame(m_client);
+    } else {
+        rc_client_idle(m_client);
     }
 }
 
 void RetroAchievementsManager::idle() {
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
-    if (m_client) {
-        rc_client_idle(m_client);
+    if (!m_client) {
+        return;
     }
+    ensureMemoryInitialized();
+    rc_client_idle(m_client);
 }
 
 void RetroAchievementsManager::reset() {
@@ -1001,6 +1073,7 @@ void RetroAchievementsManager::reset() {
 }
 
 void RetroAchievementsManager::destroy() {
+    std::lock_guard<std::recursive_mutex> lock(m_mutex);
     if (m_client) {
         rc_client_destroy(m_client);
         m_client = nullptr;
@@ -1016,6 +1089,7 @@ void RetroAchievementsManager::destroy() {
 
     m_pending_requests.clear();
     m_initialized = false;
+    m_memory_initialized = false;
     m_hardcore.store(false, std::memory_order_release);
     m_console_id = 0;
 }
@@ -1051,22 +1125,24 @@ void RetroAchievementsManager::handleServerCall(const rc_api_request_t* request,
         LOGE("Failed to find onServerRequest method on listener");
     }
 
+    if (listenerClass) env->DeleteLocalRef(listenerClass);
     env->DeleteLocalRef(jUrl);
     if (jPostData) env->DeleteLocalRef(jPostData);
     if (jContentType) env->DeleteLocalRef(jContentType);
 }
 
 void RetroAchievementsManager::sendServerResponse(int64_t requestId, int httpStatusCode, const std::string& responseBody) {
-    PendingRequest req{};
-    {
-        std::lock_guard<std::recursive_mutex> lock(m_mutex);
-        auto it = m_pending_requests.find(requestId);
-        if (it == m_pending_requests.end()) {
-            LOGW("sendServerResponse: request ID %lld not found", (long long) requestId);
-            return;
-        }
-        req = it->second;
-        m_pending_requests.erase(it);
+    std::lock_guard<std::recursive_mutex> lock(m_mutex);
+    auto it = m_pending_requests.find(requestId);
+    if (it == m_pending_requests.end()) {
+        LOGW("sendServerResponse: request ID %lld not found", (long long) requestId);
+        return;
+    }
+    PendingRequest req = it->second;
+    m_pending_requests.erase(it);
+
+    if (!m_client || !req.callback) {
+        return;
     }
 
     rc_api_server_response_t server_response;
@@ -1075,9 +1151,7 @@ void RetroAchievementsManager::sendServerResponse(int64_t requestId, int httpSta
     server_response.body_length = responseBody.size();
     server_response.http_status_code = httpStatusCode;
 
-    if (req.callback) {
-        req.callback(&server_response, req.callbackData);
-    }
+    req.callback(&server_response, req.callbackData);
 }
 
 void RetroAchievementsManager::handleEvent(const rc_client_event_t* event) {
@@ -1107,6 +1181,7 @@ void RetroAchievementsManager::handleEvent(const rc_client_event_t* event) {
                                 jBadgeName, jBadgeUrl);
         }
 
+        if (listenerClass) env->DeleteLocalRef(listenerClass);
         env->DeleteLocalRef(jTitle);
         env->DeleteLocalRef(jDesc);
         env->DeleteLocalRef(jBadgeName);
@@ -1129,6 +1204,7 @@ void RetroAchievementsManager::handleEvent(const rc_client_event_t* event) {
                                 (jfloat) ach->measured_percent);
         }
 
+        if (listenerClass) env->DeleteLocalRef(listenerClass);
         env->DeleteLocalRef(jTitle);
         env->DeleteLocalRef(jProgress);
     } else if (event->type == RC_CLIENT_EVENT_GAME_COMPLETED) {
@@ -1140,6 +1216,7 @@ void RetroAchievementsManager::handleEvent(const rc_client_event_t* event) {
         if (method) {
             env->CallVoidMethod(m_listener, method);
         }
+        if (listenerClass) env->DeleteLocalRef(listenerClass);
     }
 }
 
@@ -1153,6 +1230,7 @@ void RetroAchievementsManager::notifyLoginSuccess(const std::string& username, c
     if (method) {
         env->CallVoidMethod(m_listener, method, jUname, jToken);
     }
+    if (listenerClass) env->DeleteLocalRef(listenerClass);
     env->DeleteLocalRef(jUname);
     env->DeleteLocalRef(jToken);
 }
@@ -1166,6 +1244,7 @@ void RetroAchievementsManager::notifyLoginFailure(const std::string& error) {
     if (method) {
         env->CallVoidMethod(m_listener, method, jErr);
     }
+    if (listenerClass) env->DeleteLocalRef(listenerClass);
     env->DeleteLocalRef(jErr);
 }
 
@@ -1189,6 +1268,7 @@ void RetroAchievementsManager::notifyGameLoaded(uint32_t gameId, const std::stri
                             (jint) totalPoints,
                             jBadgeUrl);
     }
+    if (listenerClass) env->DeleteLocalRef(listenerClass);
     env->DeleteLocalRef(jTitle);
     env->DeleteLocalRef(jBadgeUrl);
 }
@@ -1202,6 +1282,7 @@ void RetroAchievementsManager::notifyGameLoadFailed(const std::string& error) {
     if (method) {
         env->CallVoidMethod(m_listener, method, jErr);
     }
+    if (listenerClass) env->DeleteLocalRef(listenerClass);
     env->DeleteLocalRef(jErr);
 }
 

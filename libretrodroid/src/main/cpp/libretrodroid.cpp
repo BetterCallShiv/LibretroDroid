@@ -515,16 +515,24 @@ void LibretroDroid::destroy() {
 }
 
 void LibretroDroid::resume() {
+    std::lock_guard<std::mutex> lock(coreLock);
     LOGD("Performing libretrodroid resume");
 
     input = std::make_unique<Input>();
 
-    fpsSync->reset();
-    audio->start();
-    refreshAspectRatio();
+    if (fpsSync) {
+        fpsSync->reset();
+    }
+    if (audio) {
+        audio->start();
+    }
+    if (video) {
+        refreshAspectRatio();
+    }
 }
 
 void LibretroDroid::pause() {
+    std::lock_guard<std::mutex> lock(coreLock);
     LOGD("Performing libretrodroid pause");
     rewinding.store(false, std::memory_order_release);
     if (audio) {
@@ -905,12 +913,18 @@ std::pair<int8_t*, size_t> LibretroDroid::serializeState() {
 
 void LibretroDroid::resetCheat() {
     std::lock_guard<std::mutex> lock(coreLock);
+    if (!gameLoaded || !core) {
+        return;
+    }
 
     core->retro_cheat_reset();
 }
 
 void LibretroDroid::setCheat(unsigned index, bool enabled, const std::string& code) {
     std::lock_guard<std::mutex> lock(coreLock);
+    if (!gameLoaded || !core) {
+        return;
+    }
 
     core->retro_cheat_set(index, enabled, Utils::cloneToCString(code));
 }

@@ -120,6 +120,7 @@ public:
 
     void* getCoreMemoryData(unsigned id);
     size_t getCoreMemorySize(unsigned id);
+    bool isGameLoaded() const { return gameLoaded; }
 
     bool requiresVideoRefresh() const;
     void clearRequiresVideoRefresh();
