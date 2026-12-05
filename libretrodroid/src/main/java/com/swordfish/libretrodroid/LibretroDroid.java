@@ -138,6 +138,7 @@ public class LibretroDroid {
     public static native void setShaderConfig(GLRetroShader shader);
     public static native void setViewport(float x, float y, float width, float height);
     public static native void setViewportAlignment(int viewportAlignment);
+    public static native void setAspectRatioMode(int aspectRatioMode);
 
     public static native boolean canSerializeState();
     public static native byte[] serializeState();

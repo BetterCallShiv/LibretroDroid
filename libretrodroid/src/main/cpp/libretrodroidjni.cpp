@@ -730,6 +730,14 @@ JNIEXPORT void JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_setViewpor
     LibretroDroid::getInstance().setViewportAlignment(viewportAlignment);
 }
 
+JNIEXPORT void JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_setAspectRatioMode(
+        JNIEnv* env,
+        jclass obj,
+        jint aspectRatioMode
+) {
+    LibretroDroid::getInstance().setAspectRatioMode(aspectRatioMode);
+}
+
 JNIEXPORT void JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_refreshAspectRatio(
     JNIEnv* env,
     jclass obj

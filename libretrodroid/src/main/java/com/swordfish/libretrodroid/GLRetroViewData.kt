@@ -31,6 +31,7 @@ class GLRetroViewData(context: Context) {
     var rtcState: ByteArray? = null
     var shader: ShaderConfig = ShaderConfig.Default
     var viewportAlignment = ViewportAlignment.CENTER
+    var aspectRatioMode = AspectRatioMode.ORIGINAL
     var rumbleEventsEnabled: Boolean = true
     var preferLowLatencyAudio: Boolean = true
     var skipDuplicateFrames: Boolean = false
@@ -42,4 +43,11 @@ enum class ViewportAlignment(val value: Int) {
     CENTER(0),
     TOP(1),
     BOTTOM(2)
+}
+
+enum class AspectRatioMode(val value: Int) {
+    ORIGINAL(0),
+    STRETCH(1),
+    RATIO_4_3(2),
+    RATIO_16_9(3)
 }

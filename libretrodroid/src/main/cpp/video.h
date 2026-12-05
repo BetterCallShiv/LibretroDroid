@@ -68,12 +68,14 @@ public:
         bool immersiveMode,
         Rect viewportRect,
         ImmersiveMode::Config immersiveModeConfig,
-        unsigned int viewportAlignment
+        unsigned int viewportAlignment,
+        unsigned int aspectRatioMode = ASPECT_RATIO_ORIGINAL
     );
 
     VideoLayout& getLayout() { return videoLayout; }
 
     void updateAspectRatio(float aspectRatio);
+    void updateAspectRatioMode(unsigned int aspectRatioMode);
     void updateScreenSize(unsigned screenWidth, unsigned screenHeight);
     void updateViewportSize(Rect viewportRect);
     void updateViewportAlignment(unsigned int viewportAlignment);

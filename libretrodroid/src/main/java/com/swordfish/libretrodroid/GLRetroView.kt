@@ -80,6 +80,13 @@ class GLRetroView(
         LibretroDroid.setViewportAlignment(value.value)
     }
 
+    var aspectRatioMode: AspectRatioMode by Delegates.observable(data.aspectRatioMode) { _, _, value ->
+        runOnEmulationThread(true) {
+            LibretroDroid.setAspectRatioMode(value.value)
+        }
+        requestRender()
+    }
+
     private val openGLESVersion: Int
 
     private var isGameLoaded = false
@@ -128,6 +135,7 @@ class GLRetroView(
         )
         LibretroDroid.setRumbleEnabled(data.rumbleEventsEnabled)
         LibretroDroid.setViewportAlignment(data.viewportAlignment.value)
+        LibretroDroid.setAspectRatioMode(data.aspectRatioMode.value)
     }
 
     @OnLifecycleEvent(Lifecycle.Event.ON_DESTROY)

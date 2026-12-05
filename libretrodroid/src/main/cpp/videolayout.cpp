@@ -23,11 +23,18 @@
 
 namespace libretrodroid {
 
-VideoLayout::VideoLayout(bool bottomLeftOrigin, float rotation, Rect viewportRect, unsigned int viewportAlignment) :
+VideoLayout::VideoLayout(
+    bool bottomLeftOrigin,
+    float rotation,
+    Rect viewportRect,
+    unsigned int viewportAlignment,
+    unsigned int aspectRatioMode
+) :
     bottomLeftOrigin(bottomLeftOrigin),
     rotation(rotation),
     viewportRect(viewportRect),
-    viewportAlignment(viewportAlignment)
+    viewportAlignment(viewportAlignment),
+    aspectRatioMode(aspectRatioMode)
 {
     updateBuffers();
 }
@@ -53,14 +60,21 @@ void VideoLayout::updateForegroundVertices() {
     float screenW = screenWidth * viewportRect.getWidth();
     float screenH = screenHeight * viewportRect.getHeight();
     float screenAspect = screenW / screenH;
-    float contentAspect = aspectRatio;
 
     float scaleX = viewportRect.getWidth();
     float scaleY = viewportRect.getHeight();
-    if (contentAspect > screenAspect) {
-        scaleY *= screenAspect / contentAspect;
-    } else {
-        scaleX *= contentAspect / screenAspect;
+    if (aspectRatioMode != ASPECT_RATIO_STRETCH) {
+        float contentAspect = aspectRatio;
+        if (aspectRatioMode == ASPECT_RATIO_4_3) {
+            contentAspect = 4.0F / 3.0F;
+        } else if (aspectRatioMode == ASPECT_RATIO_16_9) {
+            contentAspect = 16.0F / 9.0F;
+        }
+        if (contentAspect > screenAspect) {
+            scaleY *= screenAspect / contentAspect;
+        } else {
+            scaleX *= contentAspect / screenAspect;
+        }
     }
 
     float viewportXOffset = (viewportRect.getX() * 2.0f) - (1.0F - viewportRect.getWidth());
@@ -169,6 +183,13 @@ void libretrodroid::VideoLayout::updateAspectRatio(float aspectRatio) {
     LOGD("Updated aspect ratio to : %f", aspectRatio);
 
     this->aspectRatio = aspectRatio;
+    updateBuffers();
+}
+
+void VideoLayout::updateAspectRatioMode(unsigned int aspectRatioMode) {
+    LOGD("Updated aspect ratio mode to : %d", aspectRatioMode);
+
+    this->aspectRatioMode = aspectRatioMode;
     updateBuffers();
 }
 

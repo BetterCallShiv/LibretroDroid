@@ -319,6 +319,11 @@ void Video::updateViewportAlignment(unsigned int viewportAlignment) {
     videoLayout.updateViewportAlignment(viewportAlignment);
 }
 
+void Video::updateAspectRatioMode(unsigned int aspectRatioMode) {
+    videoLayout.updateAspectRatioMode(aspectRatioMode);
+    isDirty = true;
+}
+
 void Video::updateRendererSize(unsigned int width, unsigned int height) {
     LOGD("Updating renderer size: %d x %d", width, height);
     renderer->updateRenderedResolution(width, height);
@@ -337,13 +342,14 @@ Video::Video(
     bool immersiveModeEnabled,
     Rect viewportRect,
     ImmersiveMode::Config immersiveModeConfig,
-    unsigned int viewportAlignment
+    unsigned int viewportAlignment,
+    unsigned int aspectRatioMode
 ) :
     requestedShaderConfig(std::move(shaderConfig)),
     skipDuplicateFrames(skipDuplicateFrames),
     immersiveModeEnabled(immersiveModeEnabled),
     immersiveMode(immersiveModeConfig),
-    videoLayout(bottomLeftOrigin, rotation, viewportRect, viewportAlignment) {
+    videoLayout(bottomLeftOrigin, rotation, viewportRect, viewportAlignment, aspectRatioMode) {
 
     printGLString("Version", GL_VERSION);
     printGLString("Vendor", GL_VENDOR);

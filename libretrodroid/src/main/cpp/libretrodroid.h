@@ -155,6 +155,8 @@ public:
 
     void setViewportAlignment(unsigned int viewportAlignment);
 
+    void setAspectRatioMode(unsigned int aspectRatioMode);
+
     void resetGlobalVariables();
 
     // Handle callbacks
@@ -199,6 +201,7 @@ private:
 
     Rect viewportRect = Rect(0.0F, 0.0F, 1.0F, 1.0F);
     unsigned int viewportAlignment = V_ALIGN_CENTER;
+    unsigned int aspectRatioMode = ASPECT_RATIO_ORIGINAL;
     float screenRefreshRate = 60.0;
     int openglESVersion = 2;
     bool skipDuplicateFrames = false;

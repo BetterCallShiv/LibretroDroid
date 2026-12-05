@@ -26,13 +26,26 @@
 #define V_ALIGN_TOP     1
 #define V_ALIGN_BOTTOM  2
 
+#define ASPECT_RATIO_ORIGINAL 0
+#define ASPECT_RATIO_STRETCH  1
+#define ASPECT_RATIO_4_3      2
+#define ASPECT_RATIO_16_9     3
+
 namespace libretrodroid {
 
 class VideoLayout {
 public:
-    VideoLayout(bool bottomLeftOrigin, float rotation, Rect viewportRect, unsigned int viewportAlignment);
+    VideoLayout(
+        bool bottomLeftOrigin,
+        float rotation,
+        Rect viewportRect,
+        unsigned int viewportAlignment,
+        unsigned int aspectRatioMode = ASPECT_RATIO_ORIGINAL
+    );
 
     void updateAspectRatio(float aspectRatio);
+
+    void updateAspectRatioMode(unsigned int aspectRatioMode);
 
     void updateScreenSize(unsigned screenWidth, unsigned screenHeight);
 
@@ -163,6 +176,7 @@ private:
     unsigned screenHeight = 0;
 
     unsigned viewportAlignment = V_ALIGN_CENTER;
+    unsigned aspectRatioMode = ASPECT_RATIO_ORIGINAL;
 };
 
 } // namespace libretrodroid

@@ -288,7 +288,8 @@ void LibretroDroid::onSurfaceCreated() {
         immersiveModeEnabled,
         viewportRect,
         immersiveModeConfig,
-        viewportAlignment
+        viewportAlignment,
+        aspectRatioMode
     );
 
     video = std::unique_ptr<Video>(newVideo);
@@ -990,6 +991,14 @@ void LibretroDroid::setViewportAlignment(unsigned int viewportAlignment) {
 
     if (video) {
         this->video->updateViewportAlignment(viewportAlignment);
+    }
+}
+
+void LibretroDroid::setAspectRatioMode(unsigned int aspectRatioMode) {
+    this->aspectRatioMode = aspectRatioMode;
+
+    if (video) {
+        this->video->updateAspectRatioMode(aspectRatioMode);
     }
 }
 
