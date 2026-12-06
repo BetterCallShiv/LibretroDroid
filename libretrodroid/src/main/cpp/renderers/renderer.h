@@ -32,6 +32,7 @@ public:
     struct PassData {
         std::optional<unsigned int> framebuffer = std::nullopt;
         std::optional<unsigned int> texture = std::nullopt;
+        std::optional<unsigned int> passPrev2Texture = std::nullopt;
         std::optional<unsigned int> sourceTexture = std::nullopt;
         std::optional<unsigned int> width = std::nullopt;
         std::optional<unsigned int> height = std::nullopt;
@@ -48,6 +49,7 @@ public:
     virtual void onNewFrame(const void *data, unsigned width, unsigned height, size_t pitch);
     virtual bool rendersInVideoCallback() = 0;
     virtual void setShaders(ShaderManager::Chain shaders) = 0;
+    virtual void updateViewportSize(unsigned int width, unsigned int height) {}
     virtual PassData getPassData(unsigned int layer) = 0;
 
     virtual ~Renderer() = default;

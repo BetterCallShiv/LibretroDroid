@@ -37,8 +37,13 @@ sealed interface ShaderConfig {
     object SuperEagle : ShaderConfig
     object SABR : ShaderConfig
     object MixFrames : ShaderConfig
+    object XBRZFreescale : ShaderConfig
+    object ThreeXBRZ : ShaderConfig
+    object ScaleFX : ShaderConfig
+    data class FidelityFXCAS(val strength: Float = 0.65f) : ShaderConfig
 
     data class WithMotionBlur(val base: ShaderConfig) : ShaderConfig
+    data class WithCAS(val base: ShaderConfig, val strength: Float = 0.65f) : ShaderConfig
 
     data class CUT(
         val useDynamicBlend: Boolean = true,

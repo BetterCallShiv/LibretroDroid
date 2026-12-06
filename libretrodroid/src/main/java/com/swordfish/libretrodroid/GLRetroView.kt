@@ -633,11 +633,34 @@ class GLRetroView(
             is ShaderConfig.SuperEagle -> GLRetroShader(LibretroDroid.SHADER_SUPEREAGLE)
             is ShaderConfig.SABR -> GLRetroShader(LibretroDroid.SHADER_SABR)
             is ShaderConfig.MixFrames -> GLRetroShader(LibretroDroid.SHADER_MIX_FRAMES)
+            is ShaderConfig.XBRZFreescale -> GLRetroShader(LibretroDroid.SHADER_XBRZ_FREESCALE)
+            is ShaderConfig.ThreeXBRZ -> GLRetroShader(LibretroDroid.SHADER_3XBRZ)
+            is ShaderConfig.ScaleFX -> GLRetroShader(LibretroDroid.SHADER_SCALEFX)
+            is ShaderConfig.FidelityFXCAS -> GLRetroShader(
+                LibretroDroid.SHADER_FIDELITYFX_CAS,
+                buildParams(
+                    LibretroDroid.SHADER_PARAM_CAS_STRENGTH to toParam(
+                        (if (config.strength.isFinite()) config.strength else 0.65f).coerceIn(0f, 1f)
+                    ),
+                )
+            )
             is ShaderConfig.WithMotionBlur -> {
                 val baseShader = buildShader(config.base)
                 GLRetroShader(
                     baseShader.type,
                     baseShader.params + (LibretroDroid.SHADER_PARAM_MIX_FRAMES to "1"),
+                )
+            }
+            is ShaderConfig.WithCAS -> {
+                val baseShader = buildShader(config.base)
+                GLRetroShader(
+                    baseShader.type,
+                    baseShader.params + mapOf(
+                        LibretroDroid.SHADER_PARAM_CAS_SHARPEN to "1",
+                        LibretroDroid.SHADER_PARAM_CAS_STRENGTH to toParam(
+                            (if (config.strength.isFinite()) config.strength else 0.65f).coerceIn(0f, 1f)
+                        ),
+                    ),
                 )
             }
             is ShaderConfig.CUT -> GLRetroShader(

@@ -51,8 +51,14 @@ public class LibretroDroid {
     public static final int SHADER_SUPEREAGLE = 18;
     public static final int SHADER_SABR = 19;
     public static final int SHADER_MIX_FRAMES = 20;
+    public static final int SHADER_XBRZ_FREESCALE = 21;
+    public static final int SHADER_3XBRZ = 22;
+    public static final int SHADER_SCALEFX = 23;
+    public static final int SHADER_FIDELITYFX_CAS = 24;
 
     public static final String SHADER_PARAM_MIX_FRAMES = "MIX_FRAMES";
+    public static final String SHADER_PARAM_CAS_SHARPEN = "CAS_SHARPEN";
+    public static final String SHADER_PARAM_CAS_STRENGTH = "CAS_STRENGTH";
 
     public static final String SHADER_UPSCALE_CUT_PARAM_USE_DYNAMIC_BLEND = "USE_DYNAMIC_BLEND";
     public static final String SHADER_UPSCALE_CUT_PARAM_BLEND_MIN_CONTRAST_EDGE = "BLEND_MIN_CONTRAST_EDGE";

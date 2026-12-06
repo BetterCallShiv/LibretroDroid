@@ -64,8 +64,39 @@ void ImageRendererES3::rebuildShaderPasses(unsigned int width, unsigned int heig
     for (auto& i : *framebuffers) {
         ES3Utils::deleteFramebuffer(std::move(i));
     }
-    framebuffers = libretrodroid::ES3Utils::buildShaderPasses(width, height, shaders);
+    framebuffers = libretrodroid::ES3Utils::buildShaderPasses(
+        width,
+        height,
+        shaders,
+        viewportWidth,
+        viewportHeight
+    );
     passesDirty = false;
+}
+
+void ImageRendererES3::updateViewportSize(unsigned int width, unsigned int height) {
+    if (viewportWidth == width && viewportHeight == height) {
+        return;
+    }
+    viewportWidth = width;
+    viewportHeight = height;
+    bool hasViewportPass = false;
+    for (size_t i = 0; i + 1 < shaders.passes.size(); ++i) {
+        if (shaders.passes[i].scaleToViewport) {
+            hasViewportPass = true;
+            break;
+        }
+    }
+    if (hasViewportPass) {
+        if (lastFrameSize.first > 0 && lastFrameSize.second > 0) {
+            rebuildShaderPasses(
+                static_cast<unsigned int>(lastFrameSize.first),
+                static_cast<unsigned int>(lastFrameSize.second)
+            );
+        } else {
+            passesDirty = true;
+        }
+    }
 }
 
 void ImageRendererES3::updateTextureParameters() {

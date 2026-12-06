@@ -55,9 +55,9 @@ GLuint loadShader(GLenum shaderType, const char* pSource) {
                          shaderType, buf);
                     free(buf);
                 }
-                glDeleteShader(shader);
-                shader = 0;
             }
+            glDeleteShader(shader);
+            shader = 0;
         }
     }
     return shader;
@@ -71,6 +71,7 @@ GLuint createProgram(const char* pVertexSource, const char* pFragmentSource) {
 
     GLuint pixelShader = loadShader(GL_FRAGMENT_SHADER, pFragmentSource);
     if (!pixelShader) {
+        glDeleteShader(vertexShader);
         return 0;
     }
 
@@ -81,6 +82,8 @@ GLuint createProgram(const char* pVertexSource, const char* pFragmentSource) {
         glLinkProgram(program);
         GLint linkStatus = GL_FALSE;
         glGetProgramiv(program, GL_LINK_STATUS, &linkStatus);
+        glDetachShader(program, vertexShader);
+        glDetachShader(program, pixelShader);
         if (linkStatus != GL_TRUE) {
             GLint bufLength = 0;
             glGetProgramiv(program, GL_INFO_LOG_LENGTH, &bufLength);
@@ -96,19 +99,23 @@ GLuint createProgram(const char* pVertexSource, const char* pFragmentSource) {
             program = 0;
         }
     }
+    glDeleteShader(vertexShader);
+    glDeleteShader(pixelShader);
     return program;
 }
 
 ShaderManager::Chain Video::resolveShaders(const ShaderManager::Config& config) const {
-    auto shaders = ShaderManager::getShader(config);
-    if (!supportsMultiPass && shaders.hasMixFramesPrefix && shaders.passes.size() > 1) {
-        bool restoredLinear = shaders.passes.front().linear;
-        shaders.passes.erase(shaders.passes.begin());
-        shaders.hasMixFramesPrefix = false;
-        shaders.usesPrevFrame = false;
-        shaders.linearTexture = restoredLinear;
+    if (!supportsMultiPass) {
+        ShaderManager::Config sanitized = config;
+        sanitized.params.erase("MIX_FRAMES");
+        sanitized.params.erase("CAS_SHARPEN");
+        auto shaders = ShaderManager::getShader(sanitized);
+        if (shaders.passes.size() > 1) {
+            return ShaderManager::getShader({ ShaderManager::Type::SHADER_DEFAULT, {} });
+        }
+        return shaders;
     }
-    return shaders;
+    return ShaderManager::getShader(config);
 }
 
 void Video::updateProgram() {
@@ -124,39 +131,54 @@ void Video::updateProgram() {
 
     auto shaders = resolveShaders(desiredShaderConfig);
 
+    for (const auto& existing : shadersChain) {
+        if (existing.gProgram != 0) {
+            glDeleteProgram(existing.gProgram);
+        }
+    }
     shadersChain = {};
 
-    std::for_each(shaders.passes.begin(), shaders.passes.end(), [&](const auto& item){
-        auto shader = ShaderChainEntry { };
+    auto compileChain = [&](const ShaderManager::Chain& chain, std::vector<ShaderChainEntry>& out) -> bool {
+        out.clear();
+        for (const auto& item : chain.passes) {
+            auto shader = ShaderChainEntry { };
+            shader.gProgram = createProgram(item.vertex.data(), item.fragment.data());
+            if (!shader.gProgram) {
+                LOGE("Could not create gl program.");
+                for (const auto& partial : out) {
+                    if (partial.gProgram != 0) {
+                        glDeleteProgram(partial.gProgram);
+                    }
+                }
+                out.clear();
+                return false;
+            }
 
-        shader.gProgram = createProgram(item.vertex.data(), item.fragment.data());
-        if (!shader.gProgram) {
-            LOGE("Could not create gl program.");
-            throw std::runtime_error("Cannot create gl program");
+            shader.gvPositionHandle = glGetAttribLocation(shader.gProgram, "vPosition");
+            shader.gvCoordinateHandle = glGetAttribLocation(shader.gProgram, "vCoordinate");
+            shader.gTextureHandle = glGetUniformLocation(shader.gProgram, "texture");
+            shader.gPreviousPassTextureHandle = glGetUniformLocation(shader.gProgram, "previousPass");
+            shader.gPassPrev2TextureHandle = glGetUniformLocation(shader.gProgram, "passPrev2");
+            shader.gPrevFrameTextureHandle = glGetUniformLocation(shader.gProgram, "prevFrame");
+            shader.gTextureSizeHandle = glGetUniformLocation(shader.gProgram, "textureSize");
+            shader.gOutputSizeHandle = glGetUniformLocation(shader.gProgram, "outputSize");
+            shader.gPreviousPassSizeHandle = glGetUniformLocation(shader.gProgram, "previousPassSize");
+            shader.gScreenDensityHandle = glGetUniformLocation(shader.gProgram, "screenDensity");
+            shader.gFrameCountHandle = glGetUniformLocation(shader.gProgram, "frameCount");
+
+            out.push_back(shader);
         }
+        return true;
+    };
 
-        shader.gvPositionHandle = glGetAttribLocation(shader.gProgram, "vPosition");
-
-        shader.gvCoordinateHandle = glGetAttribLocation(shader.gProgram, "vCoordinate");
-
-        shader.gTextureHandle = glGetUniformLocation(shader.gProgram, "texture");
-
-        shader.gPreviousPassTextureHandle = glGetUniformLocation(shader.gProgram, "previousPass");
-
-        shader.gPrevFrameTextureHandle = glGetUniformLocation(shader.gProgram, "prevFrame");
-
-        shader.gTextureSizeHandle = glGetUniformLocation(shader.gProgram, "textureSize");
-
-        shader.gOutputSizeHandle = glGetUniformLocation(shader.gProgram, "outputSize");
-
-        shader.gPreviousPassSizeHandle = glGetUniformLocation(shader.gProgram, "previousPassSize");
-
-        shader.gScreenDensityHandle = glGetUniformLocation(shader.gProgram, "screenDensity");
-
-        shader.gFrameCountHandle = glGetUniformLocation(shader.gProgram, "frameCount");
-
-        shadersChain.push_back(shader);
-    });
+    if (!compileChain(shaders, shadersChain)) {
+        LOGE("Shader compilation failed, falling back to SHADER_DEFAULT.");
+        shaders = ShaderManager::getShader({ ShaderManager::Type::SHADER_DEFAULT, {} });
+        if (!compileChain(shaders, shadersChain)) {
+            LOGE("Fallback SHADER_DEFAULT compilation failed.");
+            return;
+        }
+    }
 
     renderer->setShaders(shaders);
 }
@@ -196,6 +218,10 @@ void Video::renderFrame(bool forceRender) {
     float finalOutH = std::max(
         1.0F,
         (renderedBounds[3] - renderedBounds[1]) * static_cast<float>(videoLayout.getScreenHeight())
+    );
+    renderer->updateViewportSize(
+        static_cast<unsigned int>(std::lround(finalOutW)),
+        static_cast<unsigned int>(std::lround(finalOutH))
     );
 
     for (int i = 0; i < shadersChain.size(); ++i) {
@@ -239,6 +265,12 @@ void Video::renderFrame(bool forceRender) {
             glUniform1i(shader.gPrevFrameTextureHandle, 2);
         }
 
+        if (shader.gPassPrev2TextureHandle != -1 && passData.passPrev2Texture.has_value()) {
+            glActiveTexture(GL_TEXTURE0 + 3);
+            glBindTexture(GL_TEXTURE_2D, passData.passPrev2Texture.value());
+            glUniform1i(shader.gPassPrev2TextureHandle, 3);
+        }
+
         glUniform2f(shader.gTextureSizeHandle, getTextureWidth(), getTextureHeight());
 
         if (shader.gOutputSizeHandle != -1) {
@@ -272,6 +304,10 @@ void Video::renderFrame(bool forceRender) {
         glDisableVertexAttribArray(shader.gvPositionHandle);
         glDisableVertexAttribArray(shader.gvCoordinateHandle);
 
+        if (shader.gPassPrev2TextureHandle != -1 && passData.passPrev2Texture.has_value()) {
+            glActiveTexture(GL_TEXTURE0 + 3);
+            glBindTexture(GL_TEXTURE_2D, 0);
+        }
         if (shader.gPrevFrameTextureHandle != -1) {
             glActiveTexture(GL_TEXTURE0 + 2);
             glBindTexture(GL_TEXTURE_2D, 0);

@@ -46,7 +46,9 @@ public:
     static std::unique_ptr<Framebuffers> buildShaderPasses(
         unsigned int width,
         unsigned int height,
-        const ShaderManager::Chain &shaders
+        const ShaderManager::Chain &shaders,
+        unsigned int viewportWidth = 0,
+        unsigned int viewportHeight = 0
     );
 
     static std::unique_ptr<ES3Utils::Framebuffer> createFramebuffer(
@@ -56,7 +58,8 @@ public:
         bool repeat,
         bool includeDepth,
         bool includeStencil,
-        unsigned int existingFramebuffer = 0
+        unsigned int existingFramebuffer = 0,
+        bool fpFramebuffer = false
     );
 
     static void deleteFramebuffer(std::unique_ptr<Framebuffer> data, bool deleteFramebufferObject = true);

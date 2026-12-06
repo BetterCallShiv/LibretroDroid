@@ -103,7 +103,29 @@ void FramebufferRenderer::rebuildShaderPasses() {
     for (auto& pass : *framebuffers) {
         ES3Utils::deleteFramebuffer(std::move(pass));
     }
-    framebuffers = ES3Utils::buildShaderPasses(width, height, shaders);
+    framebuffers = ES3Utils::buildShaderPasses(width, height, shaders, viewportWidth, viewportHeight);
+}
+
+void FramebufferRenderer::updateViewportSize(unsigned int newWidth, unsigned int newHeight) {
+    if (viewportWidth == newWidth && viewportHeight == newHeight) {
+        return;
+    }
+    viewportWidth = newWidth;
+    viewportHeight = newHeight;
+    bool hasViewportPass = false;
+    for (size_t i = 0; i + 1 < shaders.passes.size(); ++i) {
+        if (shaders.passes[i].scaleToViewport) {
+            hasViewportPass = true;
+            break;
+        }
+    }
+    if (hasViewportPass) {
+        if (width > 0 && height > 0) {
+            rebuildShaderPasses();
+        } else {
+            passesDirty = true;
+        }
+    }
 }
 
 void FramebufferRenderer::updateCoreTextureFilter() {

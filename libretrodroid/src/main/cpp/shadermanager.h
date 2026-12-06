@@ -31,6 +31,8 @@ public:
         std::string fragment;
         bool linear;
         float scale;
+        bool fpFramebuffer = false;
+        bool scaleToViewport = false;
 
         bool operator==(const ShaderManager::Pass &other) const;
     };
@@ -67,6 +69,10 @@ public:
         SHADER_SUPEREAGLE = 18,
         SHADER_SABR = 19,
         SHADER_MIX_FRAMES = 20,
+        SHADER_XBRZ_FREESCALE = 21,
+        SHADER_3XBRZ = 22,
+        SHADER_SCALEFX = 23,
+        SHADER_FIDELITYFX_CAS = 24,
     };
 
     struct Config {
@@ -101,6 +107,18 @@ private:
     static const std::string superEagleFragment;
     static const std::string sabrFragment;
     static const std::string mixFramesFragment;
+    static const std::string sharpBilinearPreviousPassFragment;
+    static const std::string xbrzDetectPass0Fragment;
+    static const std::string xbrzFreescaleFragment;
+    static const std::string xbrz3xPass0Fragment;
+    static const std::string scalefxPass0Fragment;
+    static const std::string scalefxPass1Fragment;
+    static const std::string scalefxPass2Fragment;
+    static const std::string scalefxPass3Fragment;
+    static const std::string scalefxPass4Fragment;
+    static const std::string fidelityFxCasFragment;
+    static const std::string fidelityFxCasPostFragment;
+    static const std::unordered_map<std::string, std::string> fidelityFxCasParams;
 
     static const std::unordered_map<std::string, std::string> cutUpscaleParams;
     static const std::string cutUpscaleVertex;

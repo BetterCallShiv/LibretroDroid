@@ -45,6 +45,7 @@ public:
     bool rendersInVideoCallback() override;
 
     void setShaders(ShaderManager::Chain shaders) override;
+    void updateViewportSize(unsigned int width, unsigned int height) override;
     PassData getPassData(unsigned int layer) override;
 
 private:
@@ -53,6 +54,8 @@ private:
 
     unsigned int width;
     unsigned int height;
+    unsigned int viewportWidth = 0;
+    unsigned int viewportHeight = 0;
 
     bool buffersDirty = false;
     bool passesDirty = false;

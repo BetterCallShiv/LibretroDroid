@@ -51,6 +51,7 @@ public:
         GLint gvCoordinateHandle = 0;
         GLint gTextureHandle = 0;
         GLint gPreviousPassTextureHandle = 0;
+        GLint gPassPrev2TextureHandle = -1;
         GLint gPrevFrameTextureHandle = -1;
         GLint gScreenDensityHandle = 0;
         GLint gTextureSizeHandle = 0;
