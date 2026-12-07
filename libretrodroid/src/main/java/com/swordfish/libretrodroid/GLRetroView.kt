@@ -87,6 +87,14 @@ class GLRetroView(
         requestRender()
     }
 
+    var overscanCrop: RectF by Delegates.observable(data.overscanCrop) { _, _, value ->
+        queueEvent {
+            LibretroDroid.setOverscanCrop(value.left, value.top, value.right, value.bottom)
+            publishDisplayAspectRatio()
+        }
+        requestRender()
+    }
+
     private val openGLESVersion: Int
 
     private var isGameLoaded = false
@@ -136,6 +144,12 @@ class GLRetroView(
         LibretroDroid.setRumbleEnabled(data.rumbleEventsEnabled)
         LibretroDroid.setViewportAlignment(data.viewportAlignment.value)
         LibretroDroid.setAspectRatioMode(data.aspectRatioMode.value)
+        LibretroDroid.setOverscanCrop(
+            data.overscanCrop.left,
+            data.overscanCrop.top,
+            data.overscanCrop.right,
+            data.overscanCrop.bottom
+        )
     }
 
     @OnLifecycleEvent(Lifecycle.Event.ON_DESTROY)

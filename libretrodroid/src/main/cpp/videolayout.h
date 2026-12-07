@@ -40,12 +40,15 @@ public:
         float rotation,
         Rect viewportRect,
         unsigned int viewportAlignment,
-        unsigned int aspectRatioMode = ASPECT_RATIO_ORIGINAL
+        unsigned int aspectRatioMode = ASPECT_RATIO_ORIGINAL,
+        std::array<float, 4> overscanCrop = { 0.0F, 0.0F, 0.0F, 0.0F }
     );
 
     void updateAspectRatio(float aspectRatio);
 
     void updateAspectRatioMode(unsigned int aspectRatioMode);
+
+    void updateOverscanCrop(float left, float top, float right, float bottom);
 
     void updateScreenSize(unsigned screenWidth, unsigned screenHeight);
 
@@ -59,10 +62,23 @@ public:
     std::array<float, 12>& getBackgroundVertices() { return backgroundVertices; }
     std::array<float, 12>& getFramebufferVertices() { return framebufferVertices; }
     std::array<float, 12>& getTextureCoordinates() { return textureCoordinates; }
+    std::array<float, 12>& getFullTextureCoordinates() { return fullTextureCoordinates; }
     std::array<float, 4>& getRelativeForegroundBounds() { return relativeForegroundBounds; }
 
     float getDisplayAspectRatio() const;
     std::array<float, 4> getRenderedViewportBounds() const;
+
+    bool hasOverscanCrop() const {
+        return cropLeft > 0.0F || cropTop > 0.0F || cropRight > 0.0F || cropBottom > 0.0F;
+    }
+
+    float getActiveWidthFraction() const {
+        return cropLeft + cropRight < 0.95F ? (1.0F - cropLeft - cropRight) : 0.05F;
+    }
+
+    float getActiveHeightFraction() const {
+        return cropTop + cropBottom < 0.95F ? (1.0F - cropTop - cropBottom) : 0.05F;
+    }
 
     int getScreenWidth() { return screenWidth; }
 
@@ -72,6 +88,10 @@ public:
 
 private:
     void updateBuffers();
+
+    void updateTextureCoordinates();
+
+    float getCroppedContentAspect() const;
 
     void updateForegroundVertices();
 
@@ -101,6 +121,26 @@ private:
     };
 
     std::array<float, 12> textureCoordinates {
+        0.0F,
+        0.0F,
+
+        0.0F,
+        1.0F,
+
+        1.0F,
+        0.0F,
+
+        1.0F,
+        0.0F,
+
+        0.0F,
+        1.0F,
+
+        1.0F,
+        1.0F,
+    };
+
+    std::array<float, 12> fullTextureCoordinates {
         0.0F,
         0.0F,
 
@@ -177,6 +217,10 @@ private:
 
     unsigned viewportAlignment = V_ALIGN_CENTER;
     unsigned aspectRatioMode = ASPECT_RATIO_ORIGINAL;
+    float cropLeft = 0.0F;
+    float cropTop = 0.0F;
+    float cropRight = 0.0F;
+    float cropBottom = 0.0F;
 };
 
 } // namespace libretrodroid

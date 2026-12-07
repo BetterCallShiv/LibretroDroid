@@ -148,6 +148,7 @@ private:
 
 public:
     static Chain getShader(const Config& config);
+    static Pass getPassthroughCropPass();
 };
 
 }

@@ -128,6 +128,7 @@ void LibretroDroid::resetGlobalVariables() {
     rewindBufferUsage.store(0.0f, std::memory_order_release);
     suppressInputCallback.store(false, std::memory_order_release);
     suppressAudioCallback = false;
+    overscanCrop = { 0.0F, 0.0F, 0.0F, 0.0F };
     singleSampleFrames = 0;
     currentContentFps = 60.0;
     currentCoreSampleRate = 48000.0;
@@ -289,7 +290,8 @@ void LibretroDroid::onSurfaceCreated() {
         viewportRect,
         immersiveModeConfig,
         viewportAlignment,
-        aspectRatioMode
+        aspectRatioMode,
+        overscanCrop
     );
 
     video = std::unique_ptr<Video>(newVideo);
@@ -503,6 +505,7 @@ void LibretroDroid::destroy() {
     rewindBufferUsage.store(0.0f, std::memory_order_release);
     suppressInputCallback.store(false, std::memory_order_release);
     suppressAudioCallback = false;
+    overscanCrop = { 0.0F, 0.0F, 0.0F, 0.0F };
 
     video = nullptr;
     core = nullptr;
@@ -999,6 +1002,14 @@ void LibretroDroid::setAspectRatioMode(unsigned int aspectRatioMode) {
 
     if (video) {
         this->video->updateAspectRatioMode(aspectRatioMode);
+    }
+}
+
+void LibretroDroid::setOverscanCrop(float left, float top, float right, float bottom) {
+    this->overscanCrop = { left, top, right, bottom };
+
+    if (video) {
+        this->video->updateOverscanCrop(left, top, right, bottom);
     }
 }
 

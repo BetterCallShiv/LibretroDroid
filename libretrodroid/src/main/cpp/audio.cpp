@@ -32,10 +32,11 @@ Audio::Audio(double sampleRate, double refreshRate, bool preferLowLatencyAudio) 
     contentRefreshRate = refreshRate;
     inputSampleRate = sampleRate;
     audioLatencySettings = findBestLatencySettings(preferLowLatencyAudio);
-    initializeStream();
+    std::lock_guard<std::mutex> lock(controlMutex);
+    initializeStreamLocked();
 }
 
-bool Audio::initializeStream() {
+bool Audio::initializeStreamLocked() {
     LOGI("Using low latency stream: %d", audioLatencySettings->useLowLatencyStream);
 
     int32_t audioBufferSizeFrames = computeAudioBufferSize();
@@ -88,6 +89,7 @@ void Audio::updateTiming(double newSampleRate, double newRefreshRate) {
     if (newSampleRate <= 0.0 || newRefreshRate <= 0.0) {
         return;
     }
+    std::lock_guard<std::mutex> lock(controlMutex);
     inputSampleRate = newSampleRate;
     contentRefreshRate = newRefreshRate;
     if (stream != nullptr) {
@@ -121,7 +123,11 @@ double Audio::computeMaximumLatency() const {
 }
 
 void Audio::start() {
-    startRequested = true;
+    std::lock_guard<std::mutex> lock(controlMutex);
+    startLocked();
+}
+
+void Audio::startLocked() {
     if (stream != nullptr && stream->getState() != oboe::StreamState::Started) {
         if (fifoBuffer) {
             fifoBuffer->setReadCounter(fifoBuffer->getWriteCounter());
@@ -130,13 +136,15 @@ void Audio::start() {
     }
     prebuffering.store(true, std::memory_order_release);
     resetPending.store(true, std::memory_order_release);
+    streamActive.store(true, std::memory_order_release);
     if (stream != nullptr) {
         stream->requestStart();
     }
 }
 
 void Audio::stop() {
-    startRequested = false;
+    std::lock_guard<std::mutex> lock(controlMutex);
+    streamActive.store(false, std::memory_order_release);
     lastCallbackTimeNs.store(0, std::memory_order_release);
     prebuffering.store(true, std::memory_order_release);
     resetPending.store(true, std::memory_order_release);
@@ -146,16 +154,21 @@ void Audio::stop() {
 }
 
 void Audio::write(const int16_t *data, size_t frames) {
-    if (!fifoBuffer || data == nullptr || frames == 0) {
+    if (data == nullptr || frames == 0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(controlMutex);
+    if (!fifoBuffer || !streamActive.load(std::memory_order_acquire)) {
         return;
     }
     int64_t lastCbNs = lastCallbackTimeNs.load(std::memory_order_acquire);
-    if (lastCbNs == 0) {
-        return;
-    }
-    int64_t nowNs = std::chrono::steady_clock::now().time_since_epoch().count();
-    if ((nowNs - lastCbNs) > CALLBACK_STALL_THRESHOLD_NS) {
-        return;
+    if (lastCbNs != 0) {
+        int64_t nowNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()
+        ).count();
+        if ((nowNs - lastCbNs) > CALLBACK_STALL_THRESHOLD_NS) {
+            return;
+        }
     }
 
     int32_t requested = static_cast<int32_t>(frames);
@@ -179,7 +192,9 @@ oboe::DataCallbackResult Audio::onAudioReady(oboe::AudioStream *oboeStream, void
         return oboe::DataCallbackResult::Continue;
     }
 
-    int64_t nowNs = std::chrono::steady_clock::now().time_since_epoch().count();
+    int64_t nowNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()
+    ).count();
     int64_t prevNs = lastCallbackTimeNs.load(std::memory_order_relaxed);
     if (prevNs != 0 && (nowNs - prevNs) > CALLBACK_STALL_THRESHOLD_NS) {
         if (fifoBuffer) {
@@ -203,21 +218,31 @@ oboe::DataCallbackResult Audio::onAudioReady(oboe::AudioStream *oboeStream, void
         errorIntegral = 0.0;
         lastOutputL = 0.0f;
         lastOutputR = 0.0f;
+        consecutiveUnderruns = 0;
         prebuffering.store(true, std::memory_order_relaxed);
     }
 
     int32_t capacity = static_cast<int32_t>(fifoBuffer->getBufferCapacityInFrames());
     int32_t available = static_cast<int32_t>(fifoBuffer->getFullFramesAvailable());
 
-    int32_t targetPrebuffer = audioLatencySettings->useLowLatencyStream
-        ? std::max<int32_t>(capacity / 3, 16)
-        : std::max<int32_t>(capacity / 2, 16);
+    int32_t targetPrebuffer = std::max<int32_t>(capacity / 3, 16);
     if (prebuffering.load(std::memory_order_relaxed)) {
         if (available < targetPrebuffer) {
             std::memset(outputArray, 0, static_cast<size_t>(numFrames) * 2 * sizeof(int16_t));
             return oboe::DataCallbackResult::Continue;
         }
         prebuffering.store(false, std::memory_order_relaxed);
+        consecutiveUnderruns = 0;
+    }
+
+    if (available == 0) {
+        fadeOutputToSilence(outputArray, 0, numFrames, lastOutputL, lastOutputR);
+        consecutiveUnderruns++;
+        if (consecutiveUnderruns >= MAX_UNDERRUN_CALLBACKS_BEFORE_REBUFFER) {
+            prebuffering.store(true, std::memory_order_relaxed);
+            resetPending.store(true, std::memory_order_relaxed);
+        }
+        return oboe::DataCallbackResult::Continue;
     }
 
     double dynamicBufferFactor = computeDynamicBufferConversionFactor(0.001 * numFrames);
@@ -231,19 +256,19 @@ oboe::DataCallbackResult Audio::onAudioReady(oboe::AudioStream *oboeStream, void
     if (ok) {
         lastOutputL = static_cast<float>(outputArray[(numFrames - 1) * 2]);
         lastOutputR = static_cast<float>(outputArray[(numFrames - 1) * 2 + 1]);
+        consecutiveUnderruns = 0;
     } else {
         if (underrunFrame > 0) {
             lastOutputL = static_cast<float>(outputArray[(underrunFrame - 1) * 2]);
             lastOutputR = static_cast<float>(outputArray[(underrunFrame - 1) * 2 + 1]);
         }
-        for (int32_t i = underrunFrame; i < numFrames; ++i) {
-            lastOutputL *= 0.94f;
-            lastOutputR *= 0.94f;
-            outputArray[i * 2] = static_cast<int16_t>(std::lroundf(lastOutputL));
-            outputArray[i * 2 + 1] = static_cast<int16_t>(std::lroundf(lastOutputR));
-        }
+        fadeOutputToSilence(outputArray, underrunFrame, numFrames, lastOutputL, lastOutputR);
         if (fifoBuffer->getFullFramesAvailable() == 0) {
-            prebuffering.store(true, std::memory_order_relaxed);
+            consecutiveUnderruns++;
+            if (consecutiveUnderruns >= MAX_UNDERRUN_CALLBACKS_BEFORE_REBUFFER) {
+                prebuffering.store(true, std::memory_order_relaxed);
+                resetPending.store(true, std::memory_order_relaxed);
+            }
         }
     }
 
@@ -277,6 +302,21 @@ int32_t Audio::roundToEven(int32_t x) {
     return (x / 2) * 2;
 }
 
+void Audio::fadeOutputToSilence(
+    int16_t* outputArray,
+    int32_t startFrame,
+    int32_t numFrames,
+    float& lastL,
+    float& lastR
+) {
+    for (int32_t i = startFrame; i < numFrames; ++i) {
+        lastL *= 0.94f;
+        lastR *= 0.94f;
+        outputArray[i * 2] = static_cast<int16_t>(std::lroundf(lastL));
+        outputArray[i * 2 + 1] = static_cast<int16_t>(std::lroundf(lastR));
+    }
+}
+
 void Audio::onErrorAfterClose(oboe::AudioStream* oldStream, oboe::Result result) {
     AudioStreamErrorCallback::onErrorAfterClose(oldStream, result);
     LOGI("Stream error in oboe::onErrorAfterClose %s", oboe::convertToText(result));
@@ -285,9 +325,10 @@ void Audio::onErrorAfterClose(oboe::AudioStream* oldStream, oboe::Result result)
         return;
     }
 
-    initializeStream();
-    if (startRequested) {
-        start();
+    std::lock_guard<std::mutex> lock(controlMutex);
+    initializeStreamLocked();
+    if (streamActive.load(std::memory_order_acquire)) {
+        startLocked();
     }
 }
 

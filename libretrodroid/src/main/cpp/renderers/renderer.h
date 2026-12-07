@@ -50,6 +50,7 @@ public:
     virtual bool rendersInVideoCallback() = 0;
     virtual void setShaders(ShaderManager::Chain shaders) = 0;
     virtual void updateViewportSize(unsigned int width, unsigned int height) {}
+    virtual void updateCroppedSourceSize(unsigned int width, unsigned int height) {}
     virtual PassData getPassData(unsigned int layer) = 0;
 
     virtual ~Renderer() = default;

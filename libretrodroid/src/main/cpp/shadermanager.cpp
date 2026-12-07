@@ -3189,6 +3189,10 @@ ShaderManager::Chain ShaderManager::getShader(const ShaderManager::Config& confi
     return chain;
 }
 
+ShaderManager::Pass ShaderManager::getPassthroughCropPass() {
+    return { phase1TexVertex, defaultShaderFragment, false, 1.0F, false, false };
+}
+
 std::string ShaderManager::buildDefines(
     std::unordered_map<std::string, std::string> baseParams,
     std::unordered_map<std::string, std::string> customParams

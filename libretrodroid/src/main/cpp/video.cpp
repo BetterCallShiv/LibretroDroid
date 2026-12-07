@@ -180,7 +180,66 @@ void Video::updateProgram() {
         }
     }
 
+    loadedChainLinearTexture = shaders.linearTexture;
+    loadedHasMixFramesPrefix = shaders.hasMixFramesPrefix;
     renderer->setShaders(shaders);
+}
+
+bool Video::renderCropPrepass(unsigned int croppedWidth, unsigned int croppedHeight) {
+    if (cropProgram == 0) {
+        auto pass = ShaderManager::getPassthroughCropPass();
+        cropProgram = createProgram(pass.vertex.data(), pass.fragment.data());
+        if (!cropProgram) {
+            LOGE("Could not create crop prepass gl program.");
+            return false;
+        }
+        cropPositionHandle = glGetAttribLocation(cropProgram, "vPosition");
+        cropCoordinateHandle = glGetAttribLocation(cropProgram, "vCoordinate");
+        cropTextureHandle = glGetUniformLocation(cropProgram, "texture");
+    }
+
+    if (cropFramebuffer == nullptr ||
+        cropFramebuffer->width != croppedWidth ||
+        cropFramebuffer->height != croppedHeight ||
+        cropFramebufferLinear != loadedChainLinearTexture) {
+        ES3Utils::deleteFramebuffer(std::move(cropFramebuffer));
+        cropFramebuffer = ES3Utils::createFramebuffer(
+            croppedWidth,
+            croppedHeight,
+            loadedChainLinearTexture,
+            false,
+            false,
+            false
+        );
+        cropFramebufferLinear = loadedChainLinearTexture;
+    }
+
+    glBindFramebuffer(GL_FRAMEBUFFER, cropFramebuffer->framebuffer);
+    glViewport(0, 0, croppedWidth, croppedHeight);
+
+    glUseProgram(cropProgram);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+
+    auto vertices = videoLayout.getFramebufferVertices();
+    glVertexAttribPointer(cropPositionHandle, 2, GL_FLOAT, GL_FALSE, 0, vertices.data());
+    glEnableVertexAttribArray(cropPositionHandle);
+
+    auto coordinates = videoLayout.getTextureCoordinates();
+    glVertexAttribPointer(cropCoordinateHandle, 2, GL_FLOAT, GL_FALSE, 0, coordinates.data());
+    glEnableVertexAttribArray(cropCoordinateHandle);
+
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, renderer->getTexture());
+    glUniform1i(cropTextureHandle, 0);
+
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+
+    glDisableVertexAttribArray(cropPositionHandle);
+    glDisableVertexAttribArray(cropCoordinateHandle);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glUseProgram(0);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    return true;
 }
 
 void Video::renderFrame(bool forceRender) {
@@ -193,6 +252,32 @@ void Video::renderFrame(bool forceRender) {
     glDisable(GL_CULL_FACE);
     glDisable(GL_BLEND);
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+
+    updateProgram();
+
+    bool hasCrop = videoLayout.hasOverscanCrop();
+    bool isMultiPass = supportsMultiPass && shadersChain.size() > 1;
+    unsigned int rawW = getTextureWidth() > 0.0F
+        ? static_cast<unsigned int>(std::lround(getTextureWidth()))
+        : 0U;
+    unsigned int rawH = getTextureHeight() > 0.0F
+        ? static_cast<unsigned int>(std::lround(getTextureHeight()))
+        : 0U;
+    unsigned int croppedW = 0U;
+    unsigned int croppedH = 0U;
+    if (hasCrop && isMultiPass && rawW > 0U && rawH > 0U) {
+        croppedW = std::max(1U, static_cast<unsigned int>(std::lround(rawW * videoLayout.getActiveWidthFraction())));
+        croppedH = std::max(1U, static_cast<unsigned int>(std::lround(rawH * videoLayout.getActiveHeightFraction())));
+    }
+    renderer->updateCroppedSourceSize(croppedW, croppedH);
+
+    bool cropPrepassActive = false;
+    if (croppedW > 0U && croppedH > 0U && !loadedHasMixFramesPrefix) {
+        cropPrepassActive = renderCropPrepass(croppedW, croppedH);
+    }
+    if (!cropPrepassActive && cropFramebuffer != nullptr) {
+        ES3Utils::deleteFramebuffer(std::move(cropFramebuffer));
+    }
 
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glClearColor(0.0F, 0.0F, 0.0F, 1.0F);
@@ -209,7 +294,6 @@ void Video::renderFrame(bool forceRender) {
         );
     }
 
-    updateProgram();
     auto renderedBounds = videoLayout.getRenderedViewportBounds();
     float finalOutW = std::max(
         1.0F,
@@ -245,12 +329,15 @@ void Video::renderFrame(bool forceRender) {
         glVertexAttribPointer(shader.gvPositionHandle, 2, GL_FLOAT, GL_FALSE, 0, vertices.data());
         glEnableVertexAttribArray(shader.gvPositionHandle);
 
-        auto coordinates = videoLayout.getTextureCoordinates();
+        auto coordinates = (i == 0 && !cropPrepassActive)
+            ? videoLayout.getTextureCoordinates()
+            : videoLayout.getFullTextureCoordinates();
         glVertexAttribPointer(shader.gvCoordinateHandle, 2, GL_FLOAT, GL_FALSE, 0, coordinates.data());
         glEnableVertexAttribArray(shader.gvCoordinateHandle);
 
+        uintptr_t baseTex = cropPrepassActive ? cropFramebuffer->texture : renderer->getTexture();
         glActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_2D, passData.sourceTexture.value_or(renderer->getTexture()));
+        glBindTexture(GL_TEXTURE_2D, passData.sourceTexture.value_or(baseTex));
         glUniform1i(shader.gTextureHandle, 0);
 
         if (shader.gPreviousPassTextureHandle != -1 && passData.texture.has_value()) {
@@ -271,7 +358,14 @@ void Video::renderFrame(bool forceRender) {
             glUniform1i(shader.gPassPrev2TextureHandle, 3);
         }
 
-        glUniform2f(shader.gTextureSizeHandle, getTextureWidth(), getTextureHeight());
+        float effectiveTexW = (croppedW > 0U && (cropPrepassActive || i > 0))
+            ? static_cast<float>(croppedW)
+            : getTextureWidth();
+        float effectiveTexH = (croppedH > 0U && (cropPrepassActive || i > 0))
+            ? static_cast<float>(croppedH)
+            : getTextureHeight();
+
+        glUniform2f(shader.gTextureSizeHandle, effectiveTexW, effectiveTexH);
 
         if (shader.gOutputSizeHandle != -1) {
             float passOutW = isLastPass
@@ -285,15 +379,18 @@ void Video::renderFrame(bool forceRender) {
 
         if (shader.gPreviousPassSizeHandle != -1) {
             float prevPassW = static_cast<float>(
-                passData.inputWidth.value_or(static_cast<unsigned int>(std::max(1.0F, getTextureWidth())))
+                passData.inputWidth.value_or(static_cast<unsigned int>(std::max(1.0F, effectiveTexW)))
             );
             float prevPassH = static_cast<float>(
-                passData.inputHeight.value_or(static_cast<unsigned int>(std::max(1.0F, getTextureHeight())))
+                passData.inputHeight.value_or(static_cast<unsigned int>(std::max(1.0F, effectiveTexH)))
             );
             glUniform2f(shader.gPreviousPassSizeHandle, prevPassW, prevPassH);
         }
 
-        glUniform1f(shader.gScreenDensityHandle, getScreenDensity());
+        float density = (effectiveTexW > 0.0F && effectiveTexH > 0.0F)
+            ? std::min(videoLayout.getScreenWidth() / effectiveTexW, videoLayout.getScreenHeight() / effectiveTexH)
+            : getScreenDensity();
+        glUniform1f(shader.gScreenDensityHandle, density);
 
         if (shader.gFrameCountHandle != -1) {
             glUniform1f(shader.gFrameCountHandle, static_cast<float>(frameCount % 100000U));
@@ -360,6 +457,11 @@ void Video::updateAspectRatioMode(unsigned int aspectRatioMode) {
     isDirty = true;
 }
 
+void Video::updateOverscanCrop(float left, float top, float right, float bottom) {
+    videoLayout.updateOverscanCrop(left, top, right, bottom);
+    isDirty = true;
+}
+
 void Video::updateRendererSize(unsigned int width, unsigned int height) {
     LOGD("Updating renderer size: %d x %d", width, height);
     renderer->updateRenderedResolution(width, height);
@@ -379,13 +481,14 @@ Video::Video(
     Rect viewportRect,
     ImmersiveMode::Config immersiveModeConfig,
     unsigned int viewportAlignment,
-    unsigned int aspectRatioMode
+    unsigned int aspectRatioMode,
+    std::array<float, 4> overscanCrop
 ) :
     requestedShaderConfig(std::move(shaderConfig)),
     skipDuplicateFrames(skipDuplicateFrames),
     immersiveModeEnabled(immersiveModeEnabled),
     immersiveMode(immersiveModeConfig),
-    videoLayout(bottomLeftOrigin, rotation, viewportRect, viewportAlignment, aspectRatioMode) {
+    videoLayout(bottomLeftOrigin, rotation, viewportRect, viewportAlignment, aspectRatioMode, overscanCrop) {
 
     printGLString("Version", GL_VERSION);
     printGLString("Vendor", GL_VENDOR);

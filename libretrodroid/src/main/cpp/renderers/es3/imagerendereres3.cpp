@@ -64,14 +64,33 @@ void ImageRendererES3::rebuildShaderPasses(unsigned int width, unsigned int heig
     for (auto& i : *framebuffers) {
         ES3Utils::deleteFramebuffer(std::move(i));
     }
+    unsigned int effectiveW = cropSourceWidth > 0 ? cropSourceWidth : width;
+    unsigned int effectiveH = cropSourceHeight > 0 ? cropSourceHeight : height;
     framebuffers = libretrodroid::ES3Utils::buildShaderPasses(
-        width,
-        height,
+        effectiveW,
+        effectiveH,
         shaders,
         viewportWidth,
         viewportHeight
     );
     passesDirty = false;
+}
+
+void ImageRendererES3::updateCroppedSourceSize(unsigned int width, unsigned int height) {
+    if (cropSourceWidth == width && cropSourceHeight == height) {
+        return;
+    }
+    cropSourceWidth = width;
+    cropSourceHeight = height;
+    if (lastFrameSize.first > 0 && lastFrameSize.second > 0) {
+        rebuildShaderPasses(
+            static_cast<unsigned int>(lastFrameSize.first),
+            static_cast<unsigned int>(lastFrameSize.second)
+        );
+        updateTextureParameters();
+    } else {
+        passesDirty = true;
+    }
 }
 
 void ImageRendererES3::updateViewportSize(unsigned int width, unsigned int height) {
@@ -210,8 +229,10 @@ void ImageRendererES3::setShaders(ShaderManager::Chain newShaders) {
 }
 
 Renderer::PassData ImageRendererES3::getPassData(unsigned int layer) {
-    unsigned int baseW = lastFrameSize.first > 0 ? static_cast<unsigned int>(lastFrameSize.first) : 0;
-    unsigned int baseH = lastFrameSize.second > 0 ? static_cast<unsigned int>(lastFrameSize.second) : 0;
+    unsigned int rawW = lastFrameSize.first > 0 ? static_cast<unsigned int>(lastFrameSize.first) : 0;
+    unsigned int rawH = lastFrameSize.second > 0 ? static_cast<unsigned int>(lastFrameSize.second) : 0;
+    unsigned int baseW = cropSourceWidth > 0 ? cropSourceWidth : rawW;
+    unsigned int baseH = cropSourceHeight > 0 ? cropSourceHeight : rawH;
     return ES3Utils::buildPassData(layer, *framebuffers, baseW, baseH, shaders.hasMixFramesPrefix);
 }
 

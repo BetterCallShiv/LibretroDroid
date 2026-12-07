@@ -25,6 +25,7 @@
 #include <mutex>
 
 #include "renderers/renderer.h"
+#include "renderers/es3/es3utils.h"
 #include "shadermanager.h"
 #include "utils/rect.h"
 #include "immersivemode.h"
@@ -70,13 +71,15 @@ public:
         Rect viewportRect,
         ImmersiveMode::Config immersiveModeConfig,
         unsigned int viewportAlignment,
-        unsigned int aspectRatioMode = ASPECT_RATIO_ORIGINAL
+        unsigned int aspectRatioMode = ASPECT_RATIO_ORIGINAL,
+        std::array<float, 4> overscanCrop = { 0.0F, 0.0F, 0.0F, 0.0F }
     );
 
     VideoLayout& getLayout() { return videoLayout; }
 
     void updateAspectRatio(float aspectRatio);
     void updateAspectRatioMode(unsigned int aspectRatioMode);
+    void updateOverscanCrop(float left, float top, float right, float bottom);
     void updateScreenSize(unsigned screenWidth, unsigned screenHeight);
     void updateViewportSize(Rect viewportRect);
     void updateViewportAlignment(unsigned int viewportAlignment);
@@ -99,6 +102,7 @@ public:
 private:
     ShaderManager::Chain resolveShaders(const ShaderManager::Config& config) const;
     void updateProgram();
+    bool renderCropPrepass(unsigned int croppedWidth, unsigned int croppedHeight);
 
     float getScreenDensity();
     float getTextureWidth();
@@ -119,6 +123,15 @@ private:
     unsigned int frameCount = 0;
 
     std::vector<ShaderChainEntry> shadersChain;
+    bool loadedChainLinearTexture = false;
+    bool loadedHasMixFramesPrefix = false;
+
+    GLint cropProgram = 0;
+    GLint cropPositionHandle = -1;
+    GLint cropCoordinateHandle = -1;
+    GLint cropTextureHandle = -1;
+    std::unique_ptr<ES3Utils::Framebuffer> cropFramebuffer = nullptr;
+    bool cropFramebufferLinear = false;
 
     bool immersiveModeEnabled = false;
     ImmersiveMode immersiveMode;

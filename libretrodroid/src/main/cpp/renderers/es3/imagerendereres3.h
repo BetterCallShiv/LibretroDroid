@@ -45,6 +45,7 @@ public:
 
     void setShaders(ShaderManager::Chain shaders) override;
     void updateViewportSize(unsigned int width, unsigned int height) override;
+    void updateCroppedSourceSize(unsigned int width, unsigned int height) override;
 
     PassData getPassData(unsigned int layer) override;
 
@@ -72,6 +73,8 @@ private:
     unsigned int currentIndex = 0;
     unsigned int viewportWidth = 0;
     unsigned int viewportHeight = 0;
+    unsigned int cropSourceWidth = 0;
+    unsigned int cropSourceHeight = 0;
 
     ShaderManager::Chain shaders;
     std::unique_ptr<ES3Utils::Framebuffers> framebuffers = std::make_unique<ES3Utils::Framebuffers>();

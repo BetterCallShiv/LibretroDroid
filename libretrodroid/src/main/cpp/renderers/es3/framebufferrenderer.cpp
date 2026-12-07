@@ -103,7 +103,22 @@ void FramebufferRenderer::rebuildShaderPasses() {
     for (auto& pass : *framebuffers) {
         ES3Utils::deleteFramebuffer(std::move(pass));
     }
-    framebuffers = ES3Utils::buildShaderPasses(width, height, shaders, viewportWidth, viewportHeight);
+    unsigned int effectiveW = cropSourceWidth > 0 ? cropSourceWidth : width;
+    unsigned int effectiveH = cropSourceHeight > 0 ? cropSourceHeight : height;
+    framebuffers = ES3Utils::buildShaderPasses(effectiveW, effectiveH, shaders, viewportWidth, viewportHeight);
+}
+
+void FramebufferRenderer::updateCroppedSourceSize(unsigned int croppedWidth, unsigned int croppedHeight) {
+    if (cropSourceWidth == croppedWidth && cropSourceHeight == croppedHeight) {
+        return;
+    }
+    cropSourceWidth = croppedWidth;
+    cropSourceHeight = croppedHeight;
+    if (width > 0 && height > 0) {
+        rebuildShaderPasses();
+    } else {
+        passesDirty = true;
+    }
 }
 
 void FramebufferRenderer::updateViewportSize(unsigned int newWidth, unsigned int newHeight) {
@@ -210,7 +225,9 @@ void FramebufferRenderer::setShaders(ShaderManager::Chain newShaders) {
 }
 
 Renderer::PassData FramebufferRenderer::getPassData(unsigned int layer) {
-    return ES3Utils::buildPassData(layer, *framebuffers, width, height, shaders.hasMixFramesPrefix);
+    unsigned int baseW = cropSourceWidth > 0 ? cropSourceWidth : width;
+    unsigned int baseH = cropSourceHeight > 0 ? cropSourceHeight : height;
+    return ES3Utils::buildPassData(layer, *framebuffers, baseW, baseH, shaders.hasMixFramesPrefix);
 }
 
 } //namespace libretrodroid

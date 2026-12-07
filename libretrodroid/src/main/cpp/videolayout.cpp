@@ -28,21 +28,50 @@ VideoLayout::VideoLayout(
     float rotation,
     Rect viewportRect,
     unsigned int viewportAlignment,
-    unsigned int aspectRatioMode
+    unsigned int aspectRatioMode,
+    std::array<float, 4> overscanCrop
 ) :
     bottomLeftOrigin(bottomLeftOrigin),
     rotation(rotation),
     viewportRect(viewportRect),
     viewportAlignment(viewportAlignment),
-    aspectRatioMode(aspectRatioMode)
+    aspectRatioMode(aspectRatioMode),
+    cropLeft(std::clamp(overscanCrop[0], 0.0F, 0.45F)),
+    cropTop(std::clamp(overscanCrop[1], 0.0F, 0.45F)),
+    cropRight(std::clamp(overscanCrop[2], 0.0F, 0.45F)),
+    cropBottom(std::clamp(overscanCrop[3], 0.0F, 0.45F))
 {
     updateBuffers();
 }
 
 void VideoLayout::updateBuffers() {
+    updateTextureCoordinates();
     updateForegroundVertices();
     updateBackgroundVertices();
     updateRelativeForegroundBounds();
+}
+
+void VideoLayout::updateTextureCoordinates() {
+    float u0 = cropLeft;
+    float u1 = 1.0F - cropRight;
+    float v0 = bottomLeftOrigin ? cropBottom : cropTop;
+    float v1 = bottomLeftOrigin ? (1.0F - cropTop) : (1.0F - cropBottom);
+
+    textureCoordinates = {
+        u0, v0,
+        u0, v1,
+        u1, v0,
+        u1, v0,
+        u0, v1,
+        u1, v1,
+    };
+}
+
+float VideoLayout::getCroppedContentAspect() const {
+    float baseAspect = aspectRatio > 0.0F ? aspectRatio : 1.0F;
+    float activeW = std::max(0.05F, 1.0F - cropLeft - cropRight);
+    float activeH = std::max(0.05F, 1.0F - cropTop - cropBottom);
+    return baseAspect * (activeW / activeH);
 }
 
 void VideoLayout::updateForegroundVertices() {
@@ -64,7 +93,7 @@ void VideoLayout::updateForegroundVertices() {
     float scaleX = viewportRect.getWidth();
     float scaleY = viewportRect.getHeight();
     if (aspectRatioMode != ASPECT_RATIO_STRETCH) {
-        float contentAspect = aspectRatio;
+        float contentAspect = getCroppedContentAspect();
         if (aspectRatioMode == ASPECT_RATIO_4_3) {
             contentAspect = 4.0F / 3.0F;
         } else if (aspectRatioMode == ASPECT_RATIO_16_9) {
@@ -193,6 +222,30 @@ void VideoLayout::updateAspectRatioMode(unsigned int aspectRatioMode) {
     updateBuffers();
 }
 
+void VideoLayout::updateOverscanCrop(float left, float top, float right, float bottom) {
+    float clampedLeft = std::clamp(left, 0.0F, 0.45F);
+    float clampedRight = std::clamp(right, 0.0F, 0.45F);
+    float clampedTop = std::clamp(top, 0.0F, 0.45F);
+    float clampedBottom = std::clamp(bottom, 0.0F, 0.45F);
+
+    if (clampedLeft + clampedRight > 0.90F) {
+        float scale = 0.90F / (clampedLeft + clampedRight);
+        clampedLeft *= scale;
+        clampedRight *= scale;
+    }
+    if (clampedTop + clampedBottom > 0.90F) {
+        float scale = 0.90F / (clampedTop + clampedBottom);
+        clampedTop *= scale;
+        clampedBottom *= scale;
+    }
+
+    this->cropLeft = clampedLeft;
+    this->cropTop = clampedTop;
+    this->cropRight = clampedRight;
+    this->cropBottom = clampedBottom;
+    updateBuffers();
+}
+
 void libretrodroid::VideoLayout::updateScreenSize(unsigned int width,unsigned int height) {
     LOGD("Updating screen size: %d x %d", screenWidth, screenHeight);
 
@@ -247,8 +300,8 @@ std::pair<float, float> VideoLayout::getRelativePosition(float touchX, float tou
         return {-10.0f, -10.0f};
     }
 
-    float relativeX = (touchX - xMin) / (xMax - xMin);
-    float relativeY = (touchY - yMin) / (yMax - yMin);
+    float relativeX = cropLeft + ((touchX - xMin) / (xMax - xMin)) * (1.0F - cropLeft - cropRight);
+    float relativeY = cropTop + ((touchY - yMin) / (yMax - yMin)) * (1.0F - cropTop - cropBottom);
 
     LOGD("Computed relative touch position: %.2f, %.2f", relativeX, relativeY);
 
@@ -286,10 +339,11 @@ float VideoLayout::getDisplayAspectRatio() const {
     if (aspectRatio <= 0.0F) {
         return 1.0F;
     }
+    float cropped = getCroppedContentAspect();
     if (std::abs(std::sin(rotation)) > 0.707F) {
-        return 1.0F / aspectRatio;
+        return 1.0F / cropped;
     }
-    return aspectRatio;
+    return cropped;
 }
 
 std::array<float, 4> VideoLayout::getRenderedViewportBounds() const {

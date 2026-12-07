@@ -22,6 +22,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <unistd.h>
 #include <oboe/Oboe.h>
 #include <oboe/FifoBuffer.h>
@@ -63,25 +64,28 @@ public:
 
 private:
     static int32_t roundToEven(int32_t x);
+    static void fadeOutputToSilence(int16_t* outputArray, int32_t startFrame, int32_t numFrames, float& lastL, float& lastR);
     double computeDynamicBufferConversionFactor(double dt);
     int32_t computeAudioBufferSize();
-    bool initializeStream();
+    bool initializeStreamLocked();
+    void startLocked();
     std::unique_ptr<Audio::AudioLatencySettings> findBestLatencySettings(bool preferLowLatencyAudio);
     double computeMaximumLatency() const;
 
 private:
-    const double kp = 0.006;
-    const double ki = 0.00002;
-    const double maxp = 0.003;
-    const double maxi = 0.02;
+    const double kp = 0.010;
+    const double ki = 0.00003;
+    const double maxp = 0.005;
+    const double maxi = 0.030;
 
+    std::mutex controlMutex;
     SincResampler resampler;
     std::unique_ptr<oboe::FifoBuffer> fifoBuffer = nullptr;
 
     oboe::ManagedStream stream = nullptr;
     std::unique_ptr<oboe::LatencyTuner> latencyTuner = nullptr;
 
-    bool startRequested = false;
+    std::atomic<bool> streamActive { false };
     double inputSampleRate = 48000.0;
     double contentRefreshRate = 60.0;
 
@@ -91,11 +95,13 @@ private:
     std::atomic<bool> resetPending { true };
     std::atomic<bool> muted { false };
 
-    static constexpr int64_t CALLBACK_STALL_THRESHOLD_NS = 80000000LL;
+    static constexpr int64_t CALLBACK_STALL_THRESHOLD_NS = 500000000LL;
+    static constexpr int32_t MAX_UNDERRUN_CALLBACKS_BEFORE_REBUFFER = 4;
 
     double errorIntegral = 0.0;
     float lastOutputL = 0.0f;
     float lastOutputR = 0.0f;
+    int32_t consecutiveUnderruns = 0;
     std::atomic<int64_t> lastCallbackTimeNs { 0 };
 
     std::unique_ptr<AudioLatencySettings> audioLatencySettings;

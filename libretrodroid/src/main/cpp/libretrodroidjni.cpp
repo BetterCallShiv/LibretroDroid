@@ -738,6 +738,17 @@ JNIEXPORT void JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_setAspectR
     LibretroDroid::getInstance().setAspectRatioMode(aspectRatioMode);
 }
 
+JNIEXPORT void JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_setOverscanCrop(
+        JNIEnv* env,
+        jclass obj,
+        jfloat left,
+        jfloat top,
+        jfloat right,
+        jfloat bottom
+) {
+    LibretroDroid::getInstance().setOverscanCrop(left, top, right, bottom);
+}
+
 JNIEXPORT void JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_refreshAspectRatio(
     JNIEnv* env,
     jclass obj

@@ -18,6 +18,7 @@
 package com.swordfish.libretrodroid
 
 import android.content.Context
+import android.graphics.RectF
 
 class GLRetroViewData(context: Context) {
     var coreFilePath: String? = null
@@ -32,6 +33,7 @@ class GLRetroViewData(context: Context) {
     var shader: ShaderConfig = ShaderConfig.Default
     var viewportAlignment = ViewportAlignment.CENTER
     var aspectRatioMode = AspectRatioMode.ORIGINAL
+    var overscanCrop: RectF = RectF(0f, 0f, 0f, 0f)
     var rumbleEventsEnabled: Boolean = true
     var preferLowLatencyAudio: Boolean = true
     var skipDuplicateFrames: Boolean = false
