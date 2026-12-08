@@ -34,19 +34,49 @@ unsigned FPSSync::advanceFrames() {
     double elapsed = std::chrono::duration<double>(now - lastUpdate).count();
     lastUpdate = now;
 
-    if (useVSync) {
-        if (elapsed > 0.001 && elapsed < frameDuration * 2.5) {
-            emaFramePeriod = emaFramePeriod * 0.85 + elapsed * 0.15;
+    if (elapsed > 0.001 && elapsed < frameDuration * 2.5) {
+        emaFramePeriod = emaFramePeriod * 0.85 + elapsed * 0.15;
+    }
+
+    if (warmupFramesRemaining > 0) {
+        warmupFramesRemaining--;
+        if (useVSync) {
+            return 1;
         }
+    }
+
+    if (useVSync) {
         if (emaFramePeriod >= frameDuration * 0.84) {
             return 1;
         }
         useVSync = false;
+        recoveryStableFrames = 0;
         timingChanged = true;
         accumulatedSeconds = std::min(std::max(0.0, elapsed), frameDuration * 2.0);
         unsigned frames = static_cast<unsigned>(std::floor(accumulatedSeconds / frameDuration));
         accumulatedSeconds -= static_cast<double>(frames) * frameDuration;
         return frames;
+    }
+
+    // Recover VSync pacing only after sustained stability near content rate to avoid hysteresis bounce.
+    if (matchesScreenRefreshRate && emaFramePeriod >= frameDuration * 0.94) {
+        if (++recoveryStableFrames >= 30) {
+            useVSync = true;
+            recoveryStableFrames = 0;
+            timingChanged = true;
+            accumulatedSeconds = 0.0;
+            return 1;
+        }
+    } else {
+        recoveryStableFrames = 0;
+    }
+
+    // If a single frame already overran the active pacing interval (GPU/CPU bound),
+    // do not queue catch-up multi-steps that double-render and worsen stalls.
+    const double overrunInterval = std::max(frameDuration, 1.0 / screenRefreshRate);
+    if (elapsed >= overrunInterval * 1.15) {
+        accumulatedSeconds = 0.0;
+        return 1;
     }
 
     accumulatedSeconds = std::min(accumulatedSeconds + std::max(0.0, elapsed), frameDuration * 2.0);
@@ -57,9 +87,10 @@ unsigned FPSSync::advanceFrames() {
 }
 
 FPSSync::FPSSync(double contentRefreshRate, double screenRefreshRate) {
-    this->contentRefreshRate = contentRefreshRate > 0.0 ? contentRefreshRate : 60.0;
-    this->screenRefreshRate = screenRefreshRate > 0.0 ? screenRefreshRate : 60.0;
-    this->useVSync = std::abs(this->contentRefreshRate - this->screenRefreshRate) < FPS_TOLERANCE;
+    this->contentRefreshRate = (std::isfinite(contentRefreshRate) && contentRefreshRate > 0.0) ? contentRefreshRate : 60.0;
+    this->screenRefreshRate = (std::isfinite(screenRefreshRate) && screenRefreshRate > 0.0) ? screenRefreshRate : 60.0;
+    this->matchesScreenRefreshRate = std::abs(this->contentRefreshRate - this->screenRefreshRate) < FPS_TOLERANCE;
+    this->useVSync = this->matchesScreenRefreshRate;
     this->frameDuration = 1.0 / this->contentRefreshRate;
     reset();
 }
@@ -74,7 +105,14 @@ void FPSSync::reset() {
     lastUpdate = MIN_TIME;
     accumulatedSeconds = 0.0;
     emaFramePeriod = frameDuration;
-    timingChanged = false;
+    warmupFramesRemaining = 10;
+    recoveryStableFrames = 0;
+    if (useVSync != matchesScreenRefreshRate) {
+        useVSync = matchesScreenRefreshRate;
+        timingChanged = true;
+    } else {
+        timingChanged = false;
+    }
 }
 
 bool FPSSync::consumeTimingChanged() {

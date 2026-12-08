@@ -42,6 +42,7 @@
 #include "renderers/es3/framebufferrenderer.h"
 #include "renderers/es2/imagerendereres2.h"
 #include "renderers/es3/imagerendereres3.h"
+#include "utils/glstateguard.h"
 #include "utils/utils.h"
 #include "utils/rect.h"
 #include "errorcodes.h"
@@ -135,32 +136,53 @@ void LibretroDroid::resetGlobalVariables() {
 }
 
 int LibretroDroid::availableDisks() {
-    return Environment::getInstance().getRetroDiskControlCallback() != nullptr
-           ? Environment::getInstance().getRetroDiskControlCallback()->get_num_images()
-           : 0;
+    std::lock_guard<std::mutex> lock(coreLock);
+    if (!gameLoaded) {
+        return 0;
+    }
+    const auto* diskCallback = Environment::getInstance().getRetroDiskControlCallback();
+    if (diskCallback == nullptr || diskCallback->get_num_images == nullptr) {
+        return 0;
+    }
+    return static_cast<int>(diskCallback->get_num_images());
 }
 
 int LibretroDroid::currentDisk() {
-    return Environment::getInstance().getRetroDiskControlCallback() != nullptr
-           ? Environment::getInstance().getRetroDiskControlCallback()->get_image_index()
-           : 0;
+    std::lock_guard<std::mutex> lock(coreLock);
+    if (!gameLoaded) {
+        return 0;
+    }
+    const auto* diskCallback = Environment::getInstance().getRetroDiskControlCallback();
+    if (diskCallback == nullptr || diskCallback->get_image_index == nullptr) {
+        return 0;
+    }
+    return static_cast<int>(diskCallback->get_image_index());
 }
 
 void LibretroDroid::changeDisk(unsigned int index) {
-    if (Environment::getInstance().getRetroDiskControlCallback() == nullptr) {
+    std::lock_guard<std::mutex> lock(coreLock);
+    if (!gameLoaded) {
+        return;
+    }
+    const auto* diskCallback = Environment::getInstance().getRetroDiskControlCallback();
+    if (diskCallback == nullptr ||
+        diskCallback->get_num_images == nullptr ||
+        diskCallback->get_image_index == nullptr ||
+        diskCallback->set_eject_state == nullptr ||
+        diskCallback->set_image_index == nullptr) {
         LOGE("Cannot swap disk. This platform does not support it.");
         return;
     }
 
-    if (index < 0 || index >= Environment::getInstance().getRetroDiskControlCallback()->get_num_images()) {
+    if (index >= diskCallback->get_num_images()) {
         LOGE("Requested image index is not valid.");
         return;
     }
 
-    if (Environment::getInstance().getRetroDiskControlCallback()->get_image_index() != index) {
-        Environment::getInstance().getRetroDiskControlCallback()->set_eject_state(true);
-        Environment::getInstance().getRetroDiskControlCallback()->set_image_index((unsigned) index);
-        Environment::getInstance().getRetroDiskControlCallback()->set_eject_state(false);
+    if (diskCallback->get_image_index() != index) {
+        diskCallback->set_eject_state(true);
+        diskCallback->set_image_index(index);
+        diskCallback->set_eject_state(false);
         rewindBuffer.clear();
         hasRewindStates.store(false, std::memory_order_release);
         rewindBufferUsage.store(0.0f, std::memory_order_release);
@@ -180,11 +202,48 @@ std::vector<std::vector<struct Controller>> LibretroDroid::getControllers() {
 }
 
 void LibretroDroid::setControllerType(unsigned int port, unsigned int type) {
+    std::lock_guard<std::mutex> lock(coreLock);
+    if (!gameLoaded || !core) {
+        return;
+    }
     core->retro_set_controller_port_device(port, type);
 }
 
+namespace {
+
+struct StateGLContext {
+    bool canProceed;
+    bool guardGL;
+    bool isGLES3;
+};
+
+StateGLContext prepareStateGLContext(const char* opName, const Video* video, int openglESVersion) {
+    const bool useHwAccel = Environment::getInstance().isUseHwAcceleration();
+    const bool hasCurrentContext = eglGetCurrentContext() != EGL_NO_CONTEXT;
+    if (useHwAccel && !hasCurrentContext) {
+        LOGE("Refusing %s on hardware-accelerated core without current EGL context.", opName);
+        return { false, false, false };
+    }
+    const bool guardGL = useHwAccel && hasCurrentContext && video != nullptr && video->isHardwareAccelerated();
+    const bool isGLES3 = video != nullptr ? video->isGLES3() : (openglESVersion >= 3);
+    return { true, guardGL, isGLES3 };
+}
+
+} // namespace
+
 bool LibretroDroid::unserializeState(int8_t *data, size_t size) {
     std::lock_guard<std::mutex> lock(coreLock);
+
+    if (!gameLoaded || !core) {
+        return false;
+    }
+
+    const StateGLContext stateGL = prepareStateGLContext("unserializeState", video.get(), openglESVersion);
+    if (!stateGL.canProceed) {
+        return false;
+    }
+
+    ScopedGLStateGuard stateGuard(stateGL.guardGL, stateGL.guardGL, stateGL.isGLES3);
 
     bool ok = core->retro_unserialize(data, size);
     if (ok) {
@@ -192,6 +251,7 @@ bool LibretroDroid::unserializeState(int8_t *data, size_t size) {
         rewinding.store(false, std::memory_order_release);
         hasRewindStates.store(false, std::memory_order_release);
         rewindBufferUsage.store(0.0f, std::memory_order_release);
+        dirtyVideo = true;
         if (audio) {
             audio->setMuted(false);
         }
@@ -258,12 +318,20 @@ std::pair<int8_t*, size_t> LibretroDroid::serializeRTC() {
 }
 
 void LibretroDroid::onSurfaceChanged(unsigned int width, unsigned int height) {
+    std::lock_guard<std::mutex> lock(coreLock);
     LOGD("Performing libretrodroid onSurfaceChanged");
-    video->updateScreenSize(width, height);
+    if (video) {
+        video->updateScreenSize(width, height);
+    }
 }
 
 void LibretroDroid::onSurfaceCreated() {
+    std::lock_guard<std::mutex> lock(coreLock);
     LOGD("Performing libretrodroid onSurfaceCreated");
+
+    if (!core) {
+        return;
+    }
 
     struct retro_system_av_info system_av_info {};
     core->retro_get_system_av_info(&system_av_info);
@@ -308,6 +376,7 @@ void LibretroDroid::onMotionEvent(
     float yAxis
 ) {
     LOGD("Received motion event: %d %.2f, %.2f", source, xAxis, yAxis);
+    std::lock_guard<std::mutex> lock(inputMutex);
     if (input) {
         input->onMotionEvent(port, source, xAxis, yAxis);
     }
@@ -315,6 +384,8 @@ void LibretroDroid::onMotionEvent(
 
 void LibretroDroid::onTouchEvent(float xAxis, float yAxis) {
     LOGD("Received touch event: %.2f, %.2f", xAxis, yAxis);
+    std::lock_guard<std::mutex> lock(coreLock);
+    std::lock_guard<std::mutex> inputLock(inputMutex);
     if (input && video) {
         auto [x, y] = video->getLayout().getRelativePosition(xAxis, yAxis);
         input->onMotionEvent(0, Input::MOTION_SOURCE_POINTER, x, y);
@@ -323,9 +394,15 @@ void LibretroDroid::onTouchEvent(float xAxis, float yAxis) {
 
 void LibretroDroid::onKeyEvent(unsigned int port, int action, int keyCode) {
     LOGD("Received key event with action (%d) and keycode (%d)", action, keyCode);
+    std::lock_guard<std::mutex> lock(inputMutex);
     if (input) {
         input->onKeyEvent(port, action, keyCode);
     }
+}
+
+void LibretroDroid::setDeviceGLESVersion(unsigned int majorVersion, unsigned int minorVersion) {
+    deviceGLESMajorVersion = majorVersion;
+    deviceGLESMinorVersion = minorVersion;
 }
 
 void LibretroDroid::create(
@@ -348,6 +425,10 @@ void LibretroDroid::create(
     resetGlobalVariables();
 
     Environment::getInstance().initialize(systemDir, savesDir, &callback_get_current_framebuffer);
+    Environment::getInstance().setHWGLESVersion(
+        deviceGLESMajorVersion > 0 ? std::min(GLESVersion, deviceGLESMajorVersion) : GLESVersion,
+        GLESVersion >= 3 ? deviceGLESMinorVersion : 0
+    );
     Environment::getInstance().setLanguage(language);
     Environment::getInstance().setEnableVirtualFileSystem(enableVirtualFileSystem);
     Environment::getInstance().setEnableMicrophone(enableMicrophone);
@@ -379,6 +460,8 @@ void LibretroDroid::create(
 
     // HW accelerated cores are only supported on opengles 3.
     if (Environment::getInstance().isUseHwAcceleration() && openglESVersion < 3) {
+        core->retro_deinit();
+        core = nullptr;
         throw LibretroDroidError("OpenGL ES 3 is required for this Core", ERROR_GL_NOT_COMPATIBLE);
     }
 
@@ -485,17 +568,26 @@ void LibretroDroid::loadGameFromVirtualFiles(std::vector<VFSFile> virtualFiles) 
 void LibretroDroid::destroy() {
     std::lock_guard<std::mutex> lock(coreLock);
 
+    bool wasGameLoaded = gameLoaded;
     gameLoaded = false;
     LOGD("Performing libretrodroid destroy");
 
-    if (Environment::getInstance().getHwContextDestroy() != nullptr) {
-        Environment::getInstance().getHwContextDestroy()();
+    if (core) {
+        if (Environment::getInstance().getHwContextDestroy() != nullptr) {
+            Environment::getInstance().getHwContextDestroy()();
+        }
+        if (wasGameLoaded) {
+            core->retro_unload_game();
+        }
+        core->retro_deinit();
     }
 
-    core->retro_unload_game();
-    core->retro_deinit();
-
     RetroAchievementsManager::getInstance().destroy();
+
+    {
+        std::lock_guard<std::mutex> inputLock(inputMutex);
+        input = nullptr;
+    }
 
     rewindBuffer.clear();
     std::vector<uint8_t>().swap(rewindCaptureScratch);
@@ -522,7 +614,10 @@ void LibretroDroid::resume() {
     std::lock_guard<std::mutex> lock(coreLock);
     LOGD("Performing libretrodroid resume");
 
-    input = std::make_unique<Input>();
+    {
+        std::lock_guard<std::mutex> inputLock(inputMutex);
+        input = std::make_unique<Input>();
+    }
 
     if (fpsSync) {
         fpsSync->reset();
@@ -531,7 +626,7 @@ void LibretroDroid::resume() {
         audio->start();
     }
     if (video) {
-        refreshAspectRatio();
+        refreshAspectRatioLocked();
     }
 }
 
@@ -547,11 +642,18 @@ void LibretroDroid::pause() {
 
     RetroAchievementsManager::getInstance().idle();
 
-    input = nullptr;
+    {
+        std::lock_guard<std::mutex> inputLock(inputMutex);
+        input = nullptr;
+    }
 }
 
 void LibretroDroid::step() {
     std::lock_guard<std::mutex> lock(coreLock);
+
+    if (!gameLoaded || !core) {
+        return;
+    }
 
     LOGD("Stepping into retro_run()");
 
@@ -564,7 +666,7 @@ void LibretroDroid::step() {
 
         if (fpsSync->consumeTimingChanged() && audio) {
             double inputSampleRate = currentCoreSampleRate * fpsSync->getTimeStretchFactor();
-            audio->updateTiming(inputSampleRate, currentContentFps);
+            audio->updateTiming(inputSampleRate, currentContentFps, false);
             updateAudioSampleRateMultiplier();
         }
     }
@@ -588,7 +690,13 @@ void LibretroDroid::step() {
             );
         }
         if (popped) {
-            if (core->retro_unserialize(rewindRestoreScratch.data(), rewindRestoreScratch.size())) {
+            const StateGLContext stateGL = prepareStateGLContext("rewind_unserialize", video.get(), openglESVersion);
+            bool restored = false;
+            if (stateGL.canProceed) {
+                ScopedGLStateGuard stateGuard(stateGL.guardGL, stateGL.guardGL, stateGL.isGLES3);
+                restored = core->retro_unserialize(rewindRestoreScratch.data(), rewindRestoreScratch.size());
+            }
+            if (restored) {
                 suppressInputCallback.store(true, std::memory_order_release);
                 suppressAudioCallback = true;
                 singleSampleFrames = 0;
@@ -632,8 +740,12 @@ void LibretroDroid::step() {
                 if (rewindCaptureScratch.size() != serializeSize) {
                     rewindCaptureScratch.resize(serializeSize);
                 }
-                if (core->retro_serialize(rewindCaptureScratch.data(), serializeSize)) {
-                    rewindBuffer.captureState(serializeSize, rewindCaptureScratch.data());
+                const StateGLContext stateGL = prepareStateGLContext("rewind_serialize", video.get(), openglESVersion);
+                if (stateGL.canProceed) {
+                    ScopedGLStateGuard stateGuard(stateGL.guardGL, stateGL.guardGL, stateGL.isGLES3);
+                    if (core->retro_serialize(rewindCaptureScratch.data(), serializeSize)) {
+                        rewindBuffer.captureState(serializeSize, rewindCaptureScratch.data());
+                    }
                 }
             }
         }
@@ -721,7 +833,14 @@ std::array<float, 4> LibretroDroid::getRenderedViewportBounds() {
 }
 
 void LibretroDroid::refreshAspectRatio() {
-    video->updateAspectRatio(getAspectRatio());
+    std::lock_guard<std::mutex> lock(coreLock);
+    refreshAspectRatioLocked();
+}
+
+void LibretroDroid::refreshAspectRatioLocked() {
+    if (video) {
+        video->updateAspectRatio(getAspectRatio());
+    }
 }
 
 void* LibretroDroid::getCoreMemoryData(unsigned id) {
@@ -820,6 +939,7 @@ void LibretroDroid::updateRefreshRate(float refreshRate) {
 }
 
 void LibretroDroid::setShaderConfig(ShaderManager::Config shaderConfig) {
+    std::lock_guard<std::mutex> lock(coreLock);
     fragmentShaderConfig = std::move(shaderConfig);
     if (video) {
         video->updateShaderType(fragmentShaderConfig);
@@ -857,6 +977,7 @@ int16_t LibretroDroid::handleSetInputState(
     unsigned int index,
     unsigned int id
 ) {
+    std::lock_guard<std::mutex> lock(inputMutex);
     if (input && !suppressInputCallback.load(std::memory_order_acquire)) {
         return input->getInputState(port, device, index, id);
     }
@@ -872,6 +993,9 @@ uintptr_t LibretroDroid::handleGetCurrentFrameBuffer() {
 
 void LibretroDroid::reset() {
     std::lock_guard<std::mutex> lock(coreLock);
+    if (!gameLoaded || !core) {
+        return;
+    }
 
     core->retro_reset();
     RetroAchievementsManager::getInstance().reset();
@@ -900,6 +1024,13 @@ std::pair<int8_t*, size_t> LibretroDroid::serializeState() {
     if (!gameLoaded || !core) {
         return std::pair(nullptr, 0);
     }
+
+    const StateGLContext stateGL = prepareStateGLContext("serializeState", video.get(), openglESVersion);
+    if (!stateGL.canProceed) {
+        return std::pair(nullptr, 0);
+    }
+
+    ScopedGLStateGuard stateGuard(stateGL.guardGL, stateGL.guardGL, stateGL.isGLES3);
 
     size_t size = core->retro_serialize_size();
     if (size == 0) {
@@ -982,6 +1113,7 @@ void LibretroDroid::handleRumbleUpdates(const std::function<void(int, float, flo
 }
 
 void LibretroDroid::setViewport(Rect viewportRect) {
+    std::lock_guard<std::mutex> lock(coreLock);
     this->viewportRect = viewportRect;
 
     if (video != nullptr) {
@@ -990,7 +1122,8 @@ void LibretroDroid::setViewport(Rect viewportRect) {
 }
 
 void LibretroDroid::setViewportAlignment(unsigned int viewportAlignment) {
-    this-> viewportAlignment = viewportAlignment;
+    std::lock_guard<std::mutex> lock(coreLock);
+    this->viewportAlignment = viewportAlignment;
 
     if (video) {
         this->video->updateViewportAlignment(viewportAlignment);
@@ -998,6 +1131,7 @@ void LibretroDroid::setViewportAlignment(unsigned int viewportAlignment) {
 }
 
 void LibretroDroid::setAspectRatioMode(unsigned int aspectRatioMode) {
+    std::lock_guard<std::mutex> lock(coreLock);
     this->aspectRatioMode = aspectRatioMode;
 
     if (video) {
@@ -1006,6 +1140,7 @@ void LibretroDroid::setAspectRatioMode(unsigned int aspectRatioMode) {
 }
 
 void LibretroDroid::setOverscanCrop(float left, float top, float right, float bottom) {
+    std::lock_guard<std::mutex> lock(coreLock);
     this->overscanCrop = { left, top, right, bottom };
 
     if (video) {

@@ -75,6 +75,8 @@ public:
         std::array<float, 4> overscanCrop = { 0.0F, 0.0F, 0.0F, 0.0F }
     );
 
+    ~Video();
+
     VideoLayout& getLayout() { return videoLayout; }
 
     void updateAspectRatio(float aspectRatio);
@@ -99,6 +101,14 @@ public:
         return renderer->rendersInVideoCallback();
     }
 
+    bool isHardwareAccelerated() const {
+        return hardwareAccelerated;
+    }
+
+    bool isGLES3() const {
+        return isOpenGLES3;
+    }
+
 private:
     ShaderManager::Chain resolveShaders(const ShaderManager::Config& config) const;
     void updateProgram();
@@ -119,7 +129,9 @@ private:
 
     std::atomic<bool> isDirty { false };
     bool skipDuplicateFrames = false;
+    bool hardwareAccelerated = false;
     bool supportsMultiPass = false;
+    bool isOpenGLES3 = false;
     unsigned int frameCount = 0;
 
     std::vector<ShaderChainEntry> shadersChain;

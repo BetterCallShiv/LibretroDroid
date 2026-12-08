@@ -176,9 +176,15 @@ JNIEXPORT jboolean JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_unseri
     jclass obj,
     jbyteArray state
 ) {
+    if (state == nullptr) {
+        return JNI_FALSE;
+    }
+    jboolean isCopy = JNI_FALSE;
+    jbyte* data = env->GetByteArrayElements(state, &isCopy);
+    if (data == nullptr) {
+        return JNI_FALSE;
+    }
     try {
-        jboolean isCopy = JNI_FALSE;
-        jbyte* data = env->GetByteArrayElements(state, &isCopy);
         jsize size = env->GetArrayLength(state);
 
         bool result = LibretroDroid::getInstance().unserializeState(data, size);
@@ -187,6 +193,7 @@ JNIEXPORT jboolean JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_unseri
         return result ? JNI_TRUE : JNI_FALSE;
 
     } catch (std::exception &exception) {
+        env->ReleaseByteArrayElements(state, data, JNI_ABORT);
         LOGE("Error in unserializeState: %s", exception.what());
         JavaUtils::throwRetroException(env, ERROR_SERIALIZATION);
         return JNI_FALSE;
@@ -213,6 +220,10 @@ JNIEXPORT jbyteArray JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_seri
         auto [data, size] = LibretroDroid::getInstance().serializeState();
 
         jbyteArray result = env->NewByteArray(size);
+        if (result == nullptr) {
+            delete[] data;
+            return nullptr;
+        }
         if (size > 0 && data != nullptr) {
             env->SetByteArrayRegion(result, 0, size, data);
         }
@@ -263,9 +274,15 @@ JNIEXPORT jboolean JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_unseri
     jclass obj,
     jbyteArray sram
 ) {
+    if (sram == nullptr) {
+        return JNI_FALSE;
+    }
+    jboolean isCopy = JNI_FALSE;
+    jbyte* data = env->GetByteArrayElements(sram, &isCopy);
+    if (data == nullptr) {
+        return JNI_FALSE;
+    }
     try {
-        jboolean isCopy = JNI_FALSE;
-        jbyte* data = env->GetByteArrayElements(sram, &isCopy);
         jsize size = env->GetArrayLength(sram);
 
         jboolean result = LibretroDroid::getInstance().unserializeSRAM(data, size);
@@ -274,6 +291,7 @@ JNIEXPORT jboolean JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_unseri
         return result;
 
     } catch (std::exception &exception) {
+        env->ReleaseByteArrayElements(sram, data, JNI_ABORT);
         LOGE("Error in unserializeSRAM: %s", exception.what());
         JavaUtils::throwRetroException(env, ERROR_SERIALIZATION);
         return JNI_FALSE;
@@ -288,6 +306,10 @@ JNIEXPORT jbyteArray JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_seri
         auto [data, size] = LibretroDroid::getInstance().serializeSRAM();
 
         jbyteArray result = env->NewByteArray(size);
+        if (result == nullptr) {
+            delete[] data;
+            return nullptr;
+        }
         if (size > 0 && data != nullptr) {
             env->SetByteArrayRegion(result, 0, size, (jbyte *) data);
         }
@@ -310,9 +332,15 @@ JNIEXPORT jboolean JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_unseri
     jclass obj,
     jbyteArray rtc
 ) {
+    if (rtc == nullptr) {
+        return JNI_FALSE;
+    }
+    jboolean isCopy = JNI_FALSE;
+    jbyte* data = env->GetByteArrayElements(rtc, &isCopy);
+    if (data == nullptr) {
+        return JNI_FALSE;
+    }
     try {
-        jboolean isCopy = JNI_FALSE;
-        jbyte* data = env->GetByteArrayElements(rtc, &isCopy);
         jsize size = env->GetArrayLength(rtc);
 
         jboolean result = LibretroDroid::getInstance().unserializeRTC(data, size);
@@ -321,6 +349,7 @@ JNIEXPORT jboolean JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_unseri
         return result;
 
     } catch (std::exception &exception) {
+        env->ReleaseByteArrayElements(rtc, data, JNI_ABORT);
         LOGE("Error in unserializeRTC: %s", exception.what());
         JavaUtils::throwRetroException(env, ERROR_SERIALIZATION);
         return JNI_FALSE;
@@ -335,6 +364,10 @@ JNIEXPORT jbyteArray JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_seri
         auto [data, size] = LibretroDroid::getInstance().serializeRTC();
 
         jbyteArray result = env->NewByteArray(size);
+        if (result == nullptr) {
+            delete[] data;
+            return nullptr;
+        }
         if (size > 0 && data != nullptr) {
             env->SetByteArrayRegion(result, 0, size, (jbyte *) data);
         }
@@ -408,6 +441,18 @@ JNIEXPORT void JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_onKeyEvent
     jint keyCode
 ) {
     LibretroDroid::getInstance().onKeyEvent(port, action, keyCode);
+}
+
+JNIEXPORT void JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_setDeviceGLESVersion(
+    JNIEnv* env,
+    jclass obj,
+    jint majorVersion,
+    jint minorVersion
+) {
+    LibretroDroid::getInstance().setDeviceGLESVersion(
+        static_cast<unsigned int>(majorVersion > 0 ? majorVersion : 2),
+        static_cast<unsigned int>(minorVersion > 0 ? minorVersion : 0)
+    );
 }
 
 JNIEXPORT void JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_create(
@@ -605,15 +650,32 @@ JNIEXPORT void JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_step(
     if (LibretroDroid::getInstance().requiresVideoRefresh()) {
         LibretroDroid::getInstance().clearRequiresVideoRefresh();
         jclass cls = env->GetObjectClass(glRetroView);
-        jmethodID requestAspectRatioUpdate = env->GetMethodID(cls, "refreshAspectRatio", "()V");
-        env->CallVoidMethod(glRetroView, requestAspectRatioUpdate);
+        if (cls != nullptr) {
+            jmethodID requestAspectRatioUpdate = env->GetMethodID(cls, "refreshAspectRatio", "()V");
+            if (requestAspectRatioUpdate != nullptr) {
+                env->CallVoidMethod(glRetroView, requestAspectRatioUpdate);
+            }
+            env->DeleteLocalRef(cls);
+        }
+        if (env->ExceptionCheck()) {
+            return;
+        }
     }
 
     if (LibretroDroid::getInstance().isRumbleEnabled()) {
+        jclass cls = env->GetObjectClass(glRetroView);
+        if (cls == nullptr) {
+            return;
+        }
+        jmethodID sendRumbleStrengthMethodID = env->GetMethodID(cls, "sendRumbleEvent", "(IFF)V");
+        env->DeleteLocalRef(cls);
+        if (sendRumbleStrengthMethodID == nullptr || env->ExceptionCheck()) {
+            return;
+        }
         LibretroDroid::getInstance().handleRumbleUpdates([&](int port, float weak, float strong) {
-            jclass cls = env->GetObjectClass(glRetroView);
-            jmethodID sendRumbleStrengthMethodID = env->GetMethodID(cls, "sendRumbleEvent", "(IFF)V");
-            env->CallVoidMethod(glRetroView, sendRumbleStrengthMethodID, port, weak, strong);
+            if (!env->ExceptionCheck()) {
+                env->CallVoidMethod(glRetroView, sendRumbleStrengthMethodID, port, weak, strong);
+            }
         });
     }
 }
@@ -1014,6 +1076,9 @@ JNIEXPORT jbyteArray JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_read
         return nullptr;
     }
     jbyteArray result = env->NewByteArray((jsize) bytes.size());
+    if (result == nullptr) {
+        return nullptr;
+    }
     if (!bytes.empty()) {
         env->SetByteArrayRegion(result, 0, (jsize) bytes.size(), reinterpret_cast<const jbyte*>(bytes.data()));
     }

@@ -55,6 +55,8 @@ public class LibretroDroid {
     public static final int SHADER_3XBRZ = 22;
     public static final int SHADER_SCALEFX = 23;
     public static final int SHADER_FIDELITYFX_CAS = 24;
+    public static final int SHADER_SCALEFX_HYBRID = 25;
+    public static final int SHADER_SCALEFX_RAA = 26;
 
     public static final String SHADER_PARAM_MIX_FRAMES = "MIX_FRAMES";
     public static final String SHADER_PARAM_CAS_SHARPEN = "CAS_SHARPEN";
@@ -99,6 +101,8 @@ public class LibretroDroid {
     public static final int ERROR_SERIALIZATION = 3;
     public static final int ERROR_CHEAT = 4;
     public static final int ERROR_GENERIC = -1;
+
+    public static native void setDeviceGLESVersion(int majorVersion, int minorVersion);
 
     public static native void create(
         int GLESVersion,

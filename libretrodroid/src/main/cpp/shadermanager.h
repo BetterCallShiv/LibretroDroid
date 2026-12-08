@@ -73,6 +73,8 @@ public:
         SHADER_3XBRZ = 22,
         SHADER_SCALEFX = 23,
         SHADER_FIDELITYFX_CAS = 24,
+        SHADER_SCALEFX_HYBRID = 25,
+        SHADER_SCALEFX_RAA = 26,
     };
 
     struct Config {
@@ -116,6 +118,9 @@ private:
     static const std::string scalefxPass2Fragment;
     static const std::string scalefxPass3Fragment;
     static const std::string scalefxPass4Fragment;
+    static const std::string scalefxPass4HybridFragment;
+    static const std::string raaPost3xPass0Fragment;
+    static const std::string raaPost3xPass1Fragment;
     static const std::string fidelityFxCasFragment;
     static const std::string fidelityFxCasPostFragment;
     static const std::unordered_map<std::string, std::string> fidelityFxCasParams;
@@ -140,6 +145,7 @@ private:
 
 private:
     static Chain getBaseShaderChain(const Config& config);
+    static std::string buildRaaPost3xFragment(bool horizontal);
 
     static std::string buildDefines(
         std::unordered_map<std::string, std::string> baseParams,

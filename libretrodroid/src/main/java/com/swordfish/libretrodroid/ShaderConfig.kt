@@ -40,6 +40,8 @@ sealed interface ShaderConfig {
     object XBRZFreescale : ShaderConfig
     object ThreeXBRZ : ShaderConfig
     object ScaleFX : ShaderConfig
+    object ScaleFXHybrid : ShaderConfig
+    object ScaleFXRAA : ShaderConfig
     data class FidelityFXCAS(val strength: Float = 0.65f) : ShaderConfig
 
     data class WithMotionBlur(val base: ShaderConfig) : ShaderConfig

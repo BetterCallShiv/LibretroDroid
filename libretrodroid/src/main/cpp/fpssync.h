@@ -38,8 +38,11 @@ public:
 private:
     double screenRefreshRate;
     double contentRefreshRate;
+    bool matchesScreenRefreshRate = false;
     bool useVSync;
     bool timingChanged = false;
+    unsigned warmupFramesRemaining = 0;
+    unsigned recoveryStableFrames = 0;
     const double FPS_TOLERANCE = 1.5;
 
     const TimePoint MIN_TIME = TimePoint::min();

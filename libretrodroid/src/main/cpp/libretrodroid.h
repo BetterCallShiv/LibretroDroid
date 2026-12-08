@@ -160,6 +160,7 @@ public:
     void setOverscanCrop(float left, float top, float right, float bottom);
 
     void resetGlobalVariables();
+    void setDeviceGLESVersion(unsigned int majorVersion, unsigned int minorVersion);
 
     // Handle callbacks
     void handleVideoRefresh(const void *data, unsigned width, unsigned height, size_t pitch);
@@ -175,6 +176,7 @@ private:
     void flushSingleAudioSamples();
     float findDefaultAspectRatio(const retro_system_av_info &system_av_info);
     void afterGameLoad();
+    void refreshAspectRatioLocked();
 
 protected:
     static void callback_hw_video_refresh(const void *data, unsigned width, unsigned height, size_t pitch);
@@ -207,6 +209,8 @@ private:
     std::array<float, 4> overscanCrop { 0.0F, 0.0F, 0.0F, 0.0F };
     float screenRefreshRate = 60.0;
     int openglESVersion = 2;
+    unsigned int deviceGLESMajorVersion = 3;
+    unsigned int deviceGLESMinorVersion = 0;
     bool skipDuplicateFrames = false;
     bool immersiveModeEnabled = false;
     ImmersiveMode::Config immersiveModeConfig {};
@@ -221,6 +225,7 @@ private:
     size_t singleSampleFrames = 0;
 
     std::mutex coreLock;
+    std::mutex inputMutex;
 
     std::unique_ptr<Core> core;
     std::unique_ptr<Audio> audio;

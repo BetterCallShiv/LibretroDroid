@@ -26,6 +26,7 @@
 #include "log.h"
 
 #include "video.h"
+#include "utils/glstateguard.h"
 #include "renderers/es3/framebufferrenderer.h"
 #include "renderers/es3/imagerendereres3.h"
 #include "renderers/es2/imagerendereres2.h"
@@ -221,12 +222,16 @@ bool Video::renderCropPrepass(unsigned int croppedWidth, unsigned int croppedHei
     glBindBuffer(GL_ARRAY_BUFFER, 0);
 
     auto vertices = videoLayout.getFramebufferVertices();
-    glVertexAttribPointer(cropPositionHandle, 2, GL_FLOAT, GL_FALSE, 0, vertices.data());
-    glEnableVertexAttribArray(cropPositionHandle);
+    if (cropPositionHandle >= 0) {
+        glVertexAttribPointer(cropPositionHandle, 2, GL_FLOAT, GL_FALSE, 0, vertices.data());
+        glEnableVertexAttribArray(cropPositionHandle);
+    }
 
     auto coordinates = videoLayout.getTextureCoordinates();
-    glVertexAttribPointer(cropCoordinateHandle, 2, GL_FLOAT, GL_FALSE, 0, coordinates.data());
-    glEnableVertexAttribArray(cropCoordinateHandle);
+    if (cropCoordinateHandle >= 0) {
+        glVertexAttribPointer(cropCoordinateHandle, 2, GL_FLOAT, GL_FALSE, 0, coordinates.data());
+        glEnableVertexAttribArray(cropCoordinateHandle);
+    }
 
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, renderer->getTexture());
@@ -234,8 +239,12 @@ bool Video::renderCropPrepass(unsigned int croppedWidth, unsigned int croppedHei
 
     glDrawArrays(GL_TRIANGLES, 0, 6);
 
-    glDisableVertexAttribArray(cropPositionHandle);
-    glDisableVertexAttribArray(cropCoordinateHandle);
+    if (cropPositionHandle >= 0) {
+        glDisableVertexAttribArray(cropPositionHandle);
+    }
+    if (cropCoordinateHandle >= 0) {
+        glDisableVertexAttribArray(cropCoordinateHandle);
+    }
     glBindTexture(GL_TEXTURE_2D, 0);
     glUseProgram(0);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
@@ -245,6 +254,8 @@ bool Video::renderCropPrepass(unsigned int croppedWidth, unsigned int croppedHei
 void Video::renderFrame(bool forceRender) {
     if (!forceRender && skipDuplicateFrames && !isDirty) return;
     isDirty = false;
+
+    ScopedGLStateGuard stateGuard(hardwareAccelerated, true, isOpenGLES3);
 
     glDisable(GL_DEPTH_TEST);
     glDisable(GL_SCISSOR_TEST);
@@ -281,7 +292,7 @@ void Video::renderFrame(bool forceRender) {
 
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glClearColor(0.0F, 0.0F, 0.0F, 1.0F);
-    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    glClear(GL_COLOR_BUFFER_BIT);
 
     if (immersiveModeEnabled) {
         immersiveMode.renderBackground(
@@ -326,14 +337,18 @@ void Video::renderFrame(bool forceRender) {
         glBindBuffer(GL_ARRAY_BUFFER, 0);
 
         auto vertices = isLastPass ? videoLayout.getForegroundVertices() : videoLayout.getFramebufferVertices();
-        glVertexAttribPointer(shader.gvPositionHandle, 2, GL_FLOAT, GL_FALSE, 0, vertices.data());
-        glEnableVertexAttribArray(shader.gvPositionHandle);
+        if (shader.gvPositionHandle >= 0) {
+            glVertexAttribPointer(shader.gvPositionHandle, 2, GL_FLOAT, GL_FALSE, 0, vertices.data());
+            glEnableVertexAttribArray(shader.gvPositionHandle);
+        }
 
         auto coordinates = (i == 0 && !cropPrepassActive)
             ? videoLayout.getTextureCoordinates()
             : videoLayout.getFullTextureCoordinates();
-        glVertexAttribPointer(shader.gvCoordinateHandle, 2, GL_FLOAT, GL_FALSE, 0, coordinates.data());
-        glEnableVertexAttribArray(shader.gvCoordinateHandle);
+        if (shader.gvCoordinateHandle >= 0) {
+            glVertexAttribPointer(shader.gvCoordinateHandle, 2, GL_FLOAT, GL_FALSE, 0, coordinates.data());
+            glEnableVertexAttribArray(shader.gvCoordinateHandle);
+        }
 
         uintptr_t baseTex = cropPrepassActive ? cropFramebuffer->texture : renderer->getTexture();
         glActiveTexture(GL_TEXTURE0);
@@ -398,8 +413,12 @@ void Video::renderFrame(bool forceRender) {
 
         glDrawArrays(GL_TRIANGLES, 0, 6);
 
-        glDisableVertexAttribArray(shader.gvPositionHandle);
-        glDisableVertexAttribArray(shader.gvCoordinateHandle);
+        if (shader.gvPositionHandle >= 0) {
+            glDisableVertexAttribArray(shader.gvPositionHandle);
+        }
+        if (shader.gvCoordinateHandle >= 0) {
+            glDisableVertexAttribArray(shader.gvCoordinateHandle);
+        }
 
         if (shader.gPassPrev2TextureHandle != -1 && passData.passPrev2Texture.has_value()) {
             glActiveTexture(GL_TEXTURE0 + 3);
@@ -421,7 +440,12 @@ void Video::renderFrame(bool forceRender) {
 }
 
 float Video::getScreenDensity() {
-    return std::min(videoLayout.getScreenWidth() / getTextureWidth(), videoLayout.getScreenHeight() / getTextureHeight());
+    float texW = getTextureWidth();
+    float texH = getTextureHeight();
+    if (texW <= 0.0F || texH <= 0.0F) {
+        return 1.0F;
+    }
+    return std::min(videoLayout.getScreenWidth() / texW, videoLayout.getScreenHeight() / texH);
 }
 
 float Video::getTextureWidth() {
@@ -512,7 +536,9 @@ void Video::updateShaderType(ShaderManager::Config shaderConfig) {
 }
 
 void Video::initializeRenderer(RenderingOptions renderingOptions) {
-    supportsMultiPass = renderingOptions.hardwareAccelerated || renderingOptions.openglESVersion >= 3;
+    hardwareAccelerated = renderingOptions.hardwareAccelerated;
+    isOpenGLES3 = renderingOptions.openglESVersion >= 3;
+    supportsMultiPass = renderingOptions.hardwareAccelerated || isOpenGLES3;
     auto shaders = resolveShaders(requestedShaderConfig);
 
     if (renderingOptions.hardwareAccelerated) {
@@ -533,6 +559,25 @@ void Video::initializeRenderer(RenderingOptions renderingOptions) {
 
     renderer->setPixelFormat(renderingOptions.pixelFormat);
     updateProgram();
+}
+
+Video::~Video() {
+    if (eglGetCurrentContext() != EGL_NO_CONTEXT) {
+        for (const auto& entry : shadersChain) {
+            if (entry.gProgram != 0) {
+                glDeleteProgram(entry.gProgram);
+            }
+        }
+        if (cropProgram != 0) {
+            glDeleteProgram(cropProgram);
+            cropProgram = 0;
+        }
+        if (cropFramebuffer != nullptr) {
+            ES3Utils::deleteFramebuffer(std::move(cropFramebuffer));
+        }
+    }
+    delete renderer;
+    renderer = nullptr;
 }
 
 void Video::updateAspectRatio(float aspectRatio) {

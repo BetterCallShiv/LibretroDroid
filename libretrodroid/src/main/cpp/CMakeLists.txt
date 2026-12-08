@@ -120,6 +120,7 @@ add_library(libretrodroid SHARED
         utils/libretrodroidexception.cpp
         utils/rect.h
         utils/rect.cpp
+        utils/glstateguard.h
         errorcodes.h
         errorcodes.cpp
         vfs/vfs.h

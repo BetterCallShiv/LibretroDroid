@@ -40,6 +40,7 @@ import androidx.lifecycle.coroutineScope
 import com.swordfish.libretrodroid.KtUtils.awaitUninterruptibly
 import com.swordfish.libretrodroid.gamepad.GamepadsManager
 import kotlinx.coroutines.GlobalScope
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -47,7 +48,10 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import java.util.Locale
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
 import kotlin.properties.Delegates
@@ -66,7 +70,10 @@ class GLRetroView(
     }
 
     var shader: ShaderConfig by Delegates.observable(data.shader) { _, _, value ->
-        LibretroDroid.setShaderConfig(buildShader(value))
+        val resolved = buildShader(value)
+        queueEvent {
+            LibretroDroid.setShaderConfig(resolved)
+        }
         requestRender()
     }
 
@@ -77,7 +84,10 @@ class GLRetroView(
     }
 
     var viewportAlignment: ViewportAlignment by Delegates.observable(ViewportAlignment.CENTER) { _, _, value ->
-        LibretroDroid.setViewportAlignment(value.value)
+        queueEvent {
+            LibretroDroid.setViewportAlignment(value.value)
+        }
+        requestRender()
     }
 
     var aspectRatioMode: AspectRatioMode by Delegates.observable(data.aspectRatioMode) { _, _, value ->
@@ -96,12 +106,71 @@ class GLRetroView(
     }
 
     private val openGLESVersion: Int
+    private val openGLESMinorVersion: Int
 
+    @Volatile
     private var isGameLoaded = false
+    @Volatile
     private var isEmulationReady = false
+    @Volatile
     private var isAborted = false
+    @Volatile
+    private var isDestroyed = false
 
-    private val retroGLEventsSubject = MutableSharedFlow<GLRetroEvents>(1)
+    private class PendingActiveGLTask<T>(
+        private val block: () -> T,
+        fallbackValue: T,
+    ) {
+        private val executed = AtomicBoolean(false)
+        private val latch = CountDownLatch(1)
+        @Volatile
+        var result: T = fallbackValue
+            private set
+        @Volatile
+        var error: Throwable? = null
+            private set
+        @Volatile
+        var cancelled: Boolean = false
+            private set
+
+        fun runIfPending() {
+            if (executed.compareAndSet(false, true)) {
+                try {
+                    result = block()
+                } catch (t: Throwable) {
+                    error = t
+                } finally {
+                    latch.countDown()
+                }
+            }
+        }
+
+        fun cancel() {
+            if (executed.compareAndSet(false, true)) {
+                cancelled = true
+                latch.countDown()
+            }
+        }
+
+        fun await(timeoutMs: Long): Boolean {
+            return if (timeoutMs > 0L) {
+                runCatching { latch.await(timeoutMs, TimeUnit.MILLISECONDS) }.getOrDefault(false)
+            } else {
+                latch.awaitUninterruptibly()
+                true
+            }
+        }
+    }
+
+    private val pendingActiveGLTasks = ConcurrentLinkedQueue<PendingActiveGLTask<*>>()
+    private val pendingEmulationTasks = ConcurrentLinkedQueue<PendingActiveGLTask<*>>()
+
+    private val retroGLEventsSubject =
+        MutableSharedFlow<GLRetroEvents>(
+            replay = 1,
+            extraBufferCapacity = 8,
+            onBufferOverflow = BufferOverflow.DROP_OLDEST,
+        )
     private val retroGLIssuesErrors = MutableSharedFlow<Int>(1)
 
     private val rumbleEventsSubject = MutableSharedFlow<RumbleEvent>()
@@ -114,9 +183,13 @@ class GLRetroView(
     private var activeTouchPointerId: Int = MotionEvent.INVALID_POINTER_ID
 
     init {
-        openGLESVersion = getGLESVersion(context)
+        val (majorVersion, minorVersion) = resolveGLESVersion(context)
+        openGLESVersion = majorVersion
+        openGLESMinorVersion = minorVersion
         preserveEGLContextOnPause = true
         setEGLContextClientVersion(openGLESVersion)
+        // Frontend presentation only draws a textured quad to FBO 0 and never uses a window depth buffer.
+        setEGLConfigChooser(8, 8, 8, 8, 0, 0)
         setRenderer(Renderer())
         keepScreenOn = true
     }
@@ -126,6 +199,7 @@ class GLRetroView(
         lifecycle = lifecycleOwner.lifecycle
         val initialRefreshRate = getDefaultRefreshRate()
         lastReportedRefreshRate = initialRefreshRate
+        LibretroDroid.setDeviceGLESVersion(openGLESVersion, openGLESMinorVersion)
         LibretroDroid.create(
             openGLESVersion,
             data.coreFilePath,
@@ -152,10 +226,27 @@ class GLRetroView(
         )
     }
 
+    override fun queueEvent(r: Runnable?) {
+        if (isDestroyed || isAborted || r == null) {
+            return
+        }
+        super.queueEvent(r)
+    }
+
+    override fun onDetachedFromWindow() {
+        isDestroyed = true
+        cancelPendingTasks(pendingActiveGLTasks)
+        cancelPendingTasks(pendingEmulationTasks)
+        super.onDetachedFromWindow()
+    }
+
     @OnLifecycleEvent(Lifecycle.Event.ON_DESTROY)
-    fun onDestroy() = catchExceptions {
-        unregisterDisplayListener()
-        LibretroDroid.destroy()
+    fun onDestroy() {
+        isDestroyed = true
+        cancelPendingTasks(pendingActiveGLTasks)
+        cancelPendingTasks(pendingEmulationTasks)
+        runCatching { unregisterDisplayListener() }
+        runCatching { LibretroDroid.destroy() }
         lifecycle = null
     }
 
@@ -324,9 +415,29 @@ class GLRetroView(
     }
 
     fun serializeState(useEmulationThread: Boolean = true): ByteArray {
-        return runOnEmulationThread(useEmulationThread) {
+        return runOnActiveGLThread(useEmulationThread, 5000L, ByteArray(0)) {
             LibretroDroid.serializeState()
         }
+    }
+
+    /**
+     * Captures a save state on the active GL frame loop when rendering is live so HW cores
+     * have a bound EGL context, falling back to direct serialization only if the wait times out or
+     * rendering is already paused (native code refuses HW off-context serialization safely).
+     */
+    fun serializeStateIfReady(timeoutMs: Long = 1000L): ByteArray {
+        if (Thread.currentThread().name.startsWith("GLThread")) {
+            return LibretroDroid.serializeState()
+        }
+        if (isGameLoaded && isEmulationReady && !isDestroyed && !isAborted) {
+            val (completed, bytes) = submitPendingActiveGLTask(timeoutMs, ByteArray(0)) {
+                LibretroDroid.serializeState()
+            }
+            if (completed) {
+                return bytes
+            }
+        }
+        return LibretroDroid.serializeState()
     }
 
     fun setCheat(index: Int, enable: Boolean, code: String, useEmulationThread: Boolean = true) {
@@ -336,7 +447,7 @@ class GLRetroView(
     }
 
     fun unserializeState(data: ByteArray, useEmulationThread: Boolean = true): Boolean {
-        return runOnEmulationThread(useEmulationThread) {
+        return runOnActiveGLThread(useEmulationThread, 5000L, false) {
             LibretroDroid.unserializeState(data)
         }
     }
@@ -365,7 +476,7 @@ class GLRetroView(
         }
     }
 
-    fun reset(useEmulationThread: Boolean = true) = runOnEmulationThread(useEmulationThread) {
+    fun reset(useEmulationThread: Boolean = true) = runOnActiveGLThread(useEmulationThread, 5000L, Unit) {
         LibretroDroid.reset()
     }
 
@@ -450,12 +561,13 @@ class GLRetroView(
         runOnEmulationThread(useEmulationThread) { LibretroDroid.changeDisk(index) }
     }
 
-    private fun getGLESVersion(context: Context): Int {
+    private fun resolveGLESVersion(context: Context): Pair<Int, Int> {
         val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
-        return if (activityManager.deviceConfigurationInfo.reqGlEsVersion >= 0x30000) {
-            3
+        val reqVersion = activityManager.deviceConfigurationInfo.reqGlEsVersion
+        return if (reqVersion >= 0x30000) {
+            3 to (reqVersion and 0xFFFF)
         } else {
-            2
+            2 to 0
         }
     }
 
@@ -530,12 +642,13 @@ class GLRetroView(
 
     inner class Renderer : GLSurfaceView.Renderer {
         override fun onDrawFrame(gl: GL10) = catchExceptions {
+            if (isGameLoaded) {
+                drainPendingActiveGLTasks()
+            }
             if (isEmulationReady) {
                 LibretroDroid.step(this@GLRetroView)
                 publishDisplayAspectRatio()
-                lifecycle?.coroutineScope?.launch {
-                    retroGLEventsSubject.emit(GLRetroEvents.FrameRendered)
-                }
+                retroGLEventsSubject.tryEmit(GLRetroEvents.FrameRendered)
             }
         }
 
@@ -548,36 +661,40 @@ class GLRetroView(
         override fun onSurfaceCreated(gl: GL10, config: EGLConfig) = catchExceptions {
             Thread.currentThread().priority = Thread.MAX_PRIORITY
             initializeCore()
-            lifecycle?.coroutineScope?.launch {
-                retroGLEventsSubject.emit(GLRetroEvents.SurfaceCreated)
-            }
         }
     }
 
     // These functions are called from the GL thread.
     private fun initializeCore() = catchExceptions {
-        if (isGameLoaded) return@catchExceptions
-        when {
-            data.gameFilePath != null -> loadGameFromPath(data.gameFilePath!!)
-            data.gameFileBytes != null -> loadGameFromBytes(data.gameFileBytes!!)
-            data.gameVirtualFiles.isNotEmpty() -> loadGameFromVirtualFiles(data.gameVirtualFiles)
-        }
-        data.saveRAMState?.let {
-            LibretroDroid.unserializeSRAM(it)
-            data.saveRAMState = null
-        }
-        data.rtcState?.let {
-            LibretroDroid.unserializeRTC(it)
-            data.rtcState = null
-        }
-        LibretroDroid.onSurfaceCreated()
-        LibretroDroid.refreshAspectRatio()
-        publishDisplayAspectRatio()
-        isGameLoaded = true
+        if (!isGameLoaded) {
+            when {
+                data.gameFilePath != null -> loadGameFromPath(data.gameFilePath!!)
+                data.gameFileBytes != null -> loadGameFromBytes(data.gameFileBytes!!)
+                data.gameVirtualFiles.isNotEmpty() -> loadGameFromVirtualFiles(data.gameVirtualFiles)
+            }
+            data.saveRAMState?.let {
+                LibretroDroid.unserializeSRAM(it)
+                data.saveRAMState = null
+            }
+            data.rtcState?.let {
+                LibretroDroid.unserializeRTC(it)
+                data.rtcState = null
+            }
+            LibretroDroid.onSurfaceCreated()
+            LibretroDroid.refreshAspectRatio()
+            publishDisplayAspectRatio()
+            isGameLoaded = true
 
-        KtUtils.runOnUIThread {
-            lifecycle?.addObserver(RenderLifecycleObserver())
+            KtUtils.runOnUIThread {
+                lifecycle?.addObserver(RenderLifecycleObserver())
+            }
+        } else {
+            // Re-initialize GL video resources and HW context on EGL context recreation.
+            LibretroDroid.onSurfaceCreated()
+            LibretroDroid.refreshAspectRatio()
+            publishDisplayAspectRatio()
         }
+        retroGLEventsSubject.tryEmit(GLRetroEvents.SurfaceCreated)
     }
 
     private fun loadGameFromVirtualFiles(virtualFiles: List<VirtualFile>) {
@@ -599,10 +716,12 @@ class GLRetroView(
             if (isAborted) return
             block()
         } catch (e: RetroException) {
+            isAborted = true
+            cancelPendingTasks(pendingActiveGLTasks)
+            cancelPendingTasks(pendingEmulationTasks)
             GlobalScope.launch {
                 retroGLIssuesErrors.emit(e.errorCode)
             }
-            isAborted = true
         } catch (e: Exception) {
             Log.e(TAG_LOG, "Error in GLRetroView", e)
             GlobalScope.launch {
@@ -611,20 +730,88 @@ class GLRetroView(
         }
     }
 
+    private fun drainPendingActiveGLTasks() {
+        while (!isDestroyed) {
+            val task = pendingActiveGLTasks.poll() ?: break
+            task.runIfPending()
+        }
+    }
+
+    private fun cancelPendingTasks(queue: ConcurrentLinkedQueue<PendingActiveGLTask<*>>) {
+        while (true) {
+            val task = queue.poll() ?: break
+            task.cancel()
+        }
+    }
+
+    private fun <T> submitPendingActiveGLTask(
+        timeoutMs: Long,
+        fallbackValue: T,
+        block: () -> T,
+    ): Pair<Boolean, T> {
+        val task = PendingActiveGLTask(block, fallbackValue)
+        pendingActiveGLTasks.add(task)
+        if (isDestroyed || isAborted) {
+            task.cancel()
+            pendingActiveGLTasks.remove(task)
+            return false to fallbackValue
+        }
+        requestRender()
+        val completed = task.await(timeoutMs)
+        if (!completed) {
+            task.cancel()
+            pendingActiveGLTasks.remove(task)
+        }
+        task.error?.let { throw it }
+        val executedSuccessfully = completed && !task.cancelled
+        return executedSuccessfully to task.result
+    }
+
+    private fun <T> runOnActiveGLThread(
+        useEmulationThread: Boolean,
+        timeoutMs: Long,
+        fallbackValue: T,
+        block: () -> T,
+    ): T {
+        if (!useEmulationThread) {
+            return block()
+        }
+        if (Thread.currentThread().name.startsWith("GLThread")) {
+            return block()
+        }
+        val (_, value) = submitPendingActiveGLTask(timeoutMs, fallbackValue, block)
+        return value
+    }
+
     private fun <T> runOnEmulationThread(useEmulationThread: Boolean, block: () -> T): T {
         if (!useEmulationThread || Thread.currentThread().name.startsWith("GLThread")) {
             return block()
         }
 
-        val latch = CountDownLatch(1)
-        var result: T? = null
+        @Suppress("UNCHECKED_CAST")
+        val task = PendingActiveGLTask(block, null as T)
+        pendingEmulationTasks.add(task)
+        if (isDestroyed || isAborted) {
+            task.cancel()
+            pendingEmulationTasks.remove(task)
+            throw IllegalStateException("GLRetroView is destroyed or aborted")
+        }
         queueEvent {
-            result = block()
-            latch.countDown()
+            pendingEmulationTasks.remove(task)
+            task.runIfPending()
+        }
+        if (isDestroyed || isAborted) {
+            task.cancel()
+            pendingEmulationTasks.remove(task)
+            throw IllegalStateException("GLRetroView is destroyed or aborted")
         }
 
-        latch.awaitUninterruptibly()
-        return result!!
+        task.await(0L)
+        task.error?.let { throw it }
+        if (task.cancelled) {
+            throw IllegalStateException("GLRetroView task was cancelled")
+        }
+        return task.result
     }
 
     private fun buildShader(config: ShaderConfig): GLRetroShader {
@@ -650,6 +837,8 @@ class GLRetroView(
             is ShaderConfig.XBRZFreescale -> GLRetroShader(LibretroDroid.SHADER_XBRZ_FREESCALE)
             is ShaderConfig.ThreeXBRZ -> GLRetroShader(LibretroDroid.SHADER_3XBRZ)
             is ShaderConfig.ScaleFX -> GLRetroShader(LibretroDroid.SHADER_SCALEFX)
+            is ShaderConfig.ScaleFXHybrid -> GLRetroShader(LibretroDroid.SHADER_SCALEFX_HYBRID)
+            is ShaderConfig.ScaleFXRAA -> GLRetroShader(LibretroDroid.SHADER_SCALEFX_RAA)
             is ShaderConfig.FidelityFXCAS -> GLRetroShader(
                 LibretroDroid.SHADER_FIDELITYFX_CAS,
                 buildParams(

@@ -21,8 +21,12 @@
 #include <vector>
 #include <string>
 #include <cstring>
+#include <cstdio>
 #include <cmath>
+#include <algorithm>
+#include <dlfcn.h>
 #include <EGL/egl.h>
+#include <GLES2/gl2.h>
 #include <unordered_map>
 
 #include "../../libretro-common/include/libretro.h"
@@ -42,23 +46,34 @@ void Environment::initialize(
     savesDirectory = requiredSavesDirectory;
 }
 
+void Environment::setHWGLESVersion(unsigned majorVersion, unsigned minorVersion) {
+    hwGLESMajorVersion = majorVersion;
+    hwGLESMinorVersion = minorVersion;
+}
+
 void Environment::deinitialize() {
     callback_get_current_framebuffer = nullptr;
     hw_context_reset = nullptr;
     hw_context_destroy = nullptr;
 
-    retro_disk_control_callback = nullptr;
+    hasDiskControlCallback = false;
+    std::memset(&retro_disk_control_callback, 0, sizeof(retro_disk_control_callback));
 
     savesDirectory = std::string();
     systemDirectory = std::string();
     language = RETRO_LANGUAGE_ENGLISH;
 
     pixelFormat = RETRO_PIXEL_FORMAT_RGB565;
+    hwGLESMajorVersion = 3;
+    hwGLESMinorVersion = 0;
     useHWAcceleration = false;
     useDepth = false;
     useStencil = false;
     bottomLeftOrigin = false;
     screenRotation = 0;
+    screenRotationUpdated = false;
+    useVirtualFileSystem = false;
+    enableMicrophone = false;
 
     gameGeometryUpdated = false;
     gameGeometryWidth = 0;
@@ -74,9 +89,18 @@ void Environment::deinitialize() {
     hasMemoryMap = false;
     memoryDescriptors.clear();
     memset(&memoryMap, 0, sizeof(memoryMap));
+
+    controllers.clear();
+    {
+        std::lock_guard<std::mutex> lock(variablesMutex);
+        variables.clear();
+        variableValuePool.clear();
+        dirtyVariables = false;
+    }
 }
 
 void Environment::updateVariable(const std::string& key, const std::string& value) {
+    std::lock_guard<std::mutex> lock(variablesMutex);
     auto current = variables[key];
     current.key = key;
 
@@ -88,15 +112,25 @@ void Environment::updateVariable(const std::string& key, const std::string& valu
 }
 
 bool Environment::environment_handle_set_variables(const struct retro_variable* received) {
+    std::lock_guard<std::mutex> lock(variablesMutex);
     unsigned count = 0;
-    while (received[count].key != nullptr) {
+    while (received != nullptr && received[count].key != nullptr) {
+        if (received[count].value == nullptr) {
+            count++;
+            continue;
+        }
         LOGD("Received variable %s: %s", received[count].key, received[count].value);
 
         std::string key(received[count].key);
         std::string description(received[count].value);
         std::string value(received[count].value);
 
-        auto firstValueStart = value.find(';') + 2;
+        auto sep = value.find(';');
+        if (sep == std::string::npos || sep + 2 > value.size()) {
+            count++;
+            continue;
+        }
+        auto firstValueStart = sep + 2;
         auto firstValueEnd = value.find('|', firstValueStart);
         value = value.substr(firstValueStart, firstValueEnd - firstValueStart);
 
@@ -118,14 +152,19 @@ bool Environment::environment_handle_set_variables(const struct retro_variable* 
 }
 
 bool Environment::environment_handle_get_variable(struct retro_variable* requested) {
+    if (requested == nullptr || requested->key == nullptr) {
+        return false;
+    }
     LOGD("Variable requested %s", requested->key);
+    std::lock_guard<std::mutex> lock(variablesMutex);
     auto foundVariable = variables.find(std::string(requested->key));
 
     if (foundVariable == variables.end()) {
         return false;
     }
 
-    requested->value = foundVariable->second.value.c_str();
+    auto [it, _] = variableValuePool.insert(foundVariable->second.value);
+    requested->value = it->c_str();
     return true;
 }
 
@@ -154,6 +193,28 @@ bool Environment::environment_handle_set_controller_info(const struct retro_cont
     return true;
 }
 
+static retro_proc_address_t callback_get_proc_address(const char* sym) {
+    if (sym == nullptr) {
+        return nullptr;
+    }
+    retro_proc_address_t proc = eglGetProcAddress(sym);
+    if (proc != nullptr) {
+        return proc;
+    }
+    static void* gles3Handle = dlopen("libGLESv3.so", RTLD_NOW | RTLD_LOCAL);
+    if (gles3Handle != nullptr) {
+        proc = reinterpret_cast<retro_proc_address_t>(dlsym(gles3Handle, sym));
+        if (proc != nullptr) {
+            return proc;
+        }
+    }
+    static void* gles2Handle = dlopen("libGLESv2.so", RTLD_NOW | RTLD_LOCAL);
+    if (gles2Handle != nullptr) {
+        proc = reinterpret_cast<retro_proc_address_t>(dlsym(gles2Handle, sym));
+    }
+    return proc;
+}
+
 bool Environment::environment_handle_set_hw_render(struct retro_hw_render_callback* hw_render_callback) {
     if (hw_render_callback->context_type == RETRO_HW_CONTEXT_NONE ||
         hw_render_callback->context_type == RETRO_HW_CONTEXT_DUMMY) {
@@ -166,6 +227,48 @@ bool Environment::environment_handle_set_hw_render(struct retro_hw_render_callba
         return true;
     }
 
+    unsigned effectiveMajor = hwGLESMajorVersion;
+    unsigned effectiveMinor = hwGLESMinorVersion;
+    if (eglGetCurrentContext() != EGL_NO_CONTEXT) {
+        const char* versionStr = reinterpret_cast<const char*>(glGetString(GL_VERSION));
+        unsigned ctxMajor = 0;
+        unsigned ctxMinor = 0;
+        if (versionStr != nullptr && std::sscanf(versionStr, "OpenGL ES %u.%u", &ctxMajor, &ctxMinor) == 2) {
+            if (ctxMajor > effectiveMajor || (ctxMajor == effectiveMajor && ctxMinor > effectiveMinor)) {
+                effectiveMajor = ctxMajor;
+                effectiveMinor = ctxMinor;
+            }
+        }
+    }
+
+    switch (hw_render_callback->context_type) {
+        case RETRO_HW_CONTEXT_OPENGLES2:
+            break;
+        case RETRO_HW_CONTEXT_OPENGLES3:
+            if (effectiveMajor < 3) {
+                LOGW("Rejecting RETRO_HW_CONTEXT_OPENGLES3 on GLES %u.%u", effectiveMajor, effectiveMinor);
+                return false;
+            }
+            break;
+        case RETRO_HW_CONTEXT_OPENGLES_VERSION:
+            if (hw_render_callback->version_major > effectiveMajor ||
+                (hw_render_callback->version_major == effectiveMajor &&
+                 hw_render_callback->version_minor > effectiveMinor)) {
+                LOGW(
+                    "Rejecting RETRO_HW_CONTEXT_OPENGLES_VERSION %u.%u on GLES %u.%u",
+                    hw_render_callback->version_major,
+                    hw_render_callback->version_minor,
+                    effectiveMajor,
+                    effectiveMinor
+                );
+                return false;
+            }
+            break;
+        default:
+            LOGW("Rejecting unsupported HW render context_type = %d", hw_render_callback->context_type);
+            return false;
+    }
+
     useHWAcceleration = true;
     useDepth = hw_render_callback->depth;
     useStencil = hw_render_callback->stencil;
@@ -174,7 +277,7 @@ bool Environment::environment_handle_set_hw_render(struct retro_hw_render_callba
     hw_context_destroy = hw_render_callback->context_destroy;
     hw_context_reset = hw_render_callback->context_reset;
     hw_render_callback->get_current_framebuffer = callback_get_current_framebuffer;
-    hw_render_callback->get_proc_address = &eglGetProcAddress;
+    hw_render_callback->get_proc_address = &callback_get_proc_address;
 
     return true;
 }
@@ -220,6 +323,7 @@ void Environment::callback_retro_log(enum retro_log_level level, const char *fmt
             // Log nothing in here.
             break;
     }
+    va_end(argptr);
 }
 
 bool Environment::callback_set_rumble_state(unsigned port, enum retro_rumble_effect effect, uint16_t strength) {
@@ -268,6 +372,7 @@ bool Environment::handle_callback_environment(unsigned cmd, void *data) {
             return environment_handle_set_variables(static_cast<const struct retro_variable*>(data));
 
         case RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE: {
+            std::lock_guard<std::mutex> lock(variablesMutex);
             LOGD("Called RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE. Is dirty?: %d", dirtyVariables);
             *((bool*) data) = dirtyVariables;
             dirtyVariables = false;
@@ -276,7 +381,9 @@ bool Environment::handle_callback_environment(unsigned cmd, void *data) {
 
         case RETRO_ENVIRONMENT_GET_PREFERRED_HW_RENDER: {
             LOGD("Called RETRO_ENVIRONMENT_GET_PREFERRED_HW_RENDER");
-            *((unsigned*) data) = retro_hw_context_type::RETRO_HW_CONTEXT_OPENGLES3;
+            *((unsigned*) data) = (hwGLESMajorVersion >= 3)
+                ? retro_hw_context_type::RETRO_HW_CONTEXT_OPENGLES3
+                : retro_hw_context_type::RETRO_HW_CONTEXT_OPENGLES2;
             return true;
         }
 
@@ -306,15 +413,54 @@ bool Environment::handle_callback_environment(unsigned cmd, void *data) {
 
         case RETRO_ENVIRONMENT_SET_ROTATION: {
             LOGD("Called RETRO_ENVIRONMENT_SET_ROTATION");
+            if (data == nullptr) {
+                return false;
+            }
             unsigned screenRotationIndex = (*static_cast<unsigned*>(data));
             screenRotation = screenRotationIndex * (float) (-M_PI / 2.0);
             screenRotationUpdated = true;
             return true;
         }
 
+        case RETRO_ENVIRONMENT_GET_DISK_CONTROL_INTERFACE_VERSION: {
+            LOGD("Called RETRO_ENVIRONMENT_GET_DISK_CONTROL_INTERFACE_VERSION");
+            if (data == nullptr) {
+                return false;
+            }
+            *static_cast<unsigned*>(data) = 1;
+            return true;
+        }
+
         case RETRO_ENVIRONMENT_SET_DISK_CONTROL_INTERFACE: {
-            LOGD("Called RETRO_ENVIRONMENT_SET_ROTATION");
-            retro_disk_control_callback = static_cast<struct retro_disk_control_callback*>(data);
+            LOGD("Called RETRO_ENVIRONMENT_SET_DISK_CONTROL_INTERFACE");
+            std::memset(&retro_disk_control_callback, 0, sizeof(retro_disk_control_callback));
+            if (data == nullptr) {
+                hasDiskControlCallback = false;
+                return true;
+            }
+            // Cores may pass a stack-allocated callback struct, so copy by value.
+            const auto* cb = static_cast<const struct retro_disk_control_callback*>(data);
+            retro_disk_control_callback.set_eject_state = cb->set_eject_state;
+            retro_disk_control_callback.get_eject_state = cb->get_eject_state;
+            retro_disk_control_callback.get_image_index = cb->get_image_index;
+            retro_disk_control_callback.set_image_index = cb->set_image_index;
+            retro_disk_control_callback.get_num_images = cb->get_num_images;
+            retro_disk_control_callback.replace_image_index = cb->replace_image_index;
+            retro_disk_control_callback.add_image_index = cb->add_image_index;
+            hasDiskControlCallback = true;
+            return true;
+        }
+
+        case RETRO_ENVIRONMENT_SET_DISK_CONTROL_EXT_INTERFACE: {
+            LOGD("Called RETRO_ENVIRONMENT_SET_DISK_CONTROL_EXT_INTERFACE");
+            std::memset(&retro_disk_control_callback, 0, sizeof(retro_disk_control_callback));
+            if (data == nullptr) {
+                hasDiskControlCallback = false;
+                return true;
+            }
+            retro_disk_control_callback =
+                *static_cast<const struct retro_disk_control_ext_callback*>(data);
+            hasDiskControlCallback = true;
             return true;
         }
 
@@ -339,7 +485,10 @@ bool Environment::handle_callback_environment(unsigned cmd, void *data) {
         }
 
         case RETRO_ENVIRONMENT_SET_GEOMETRY: {
-            struct retro_game_geometry *geometry = static_cast<struct retro_game_geometry *>(data);
+            const auto* geometry = static_cast<const struct retro_game_geometry*>(data);
+            if (geometry == nullptr) {
+                return false;
+            }
             gameGeometryHeight = geometry->base_height;
             gameGeometryWidth = geometry->base_width;
             gameGeometryAspectRatio = geometry->aspect_ratio;
@@ -357,6 +506,9 @@ bool Environment::handle_callback_environment(unsigned cmd, void *data) {
 
         case RETRO_ENVIRONMENT_GET_LANGUAGE:
             LOGD("Called RETRO_ENVIRONMENT_GET_LANGUAGE");
+            if (data == nullptr) {
+                return false;
+            }
             *((unsigned*) data) = language;
             return true;
 
@@ -420,8 +572,8 @@ retro_hw_context_reset_t Environment::getHwContextDestroy() const {
     return hw_context_destroy;
 }
 
-struct retro_disk_control_callback* Environment::getRetroDiskControlCallback() const {
-    return retro_disk_control_callback;
+const struct retro_disk_control_ext_callback* Environment::getRetroDiskControlCallback() const {
+    return hasDiskControlCallback ? &retro_disk_control_callback : nullptr;
 }
 
 int Environment::getPixelFormat() const {
@@ -486,6 +638,7 @@ void Environment::clearSystemAVTimingUpdated() {
 
 const std::vector<struct Variable> Environment::getVariables() const {
     std::vector<struct Variable> result;
+    std::lock_guard<std::mutex> lock(variablesMutex);
 
     std::for_each(
         variables.begin(),

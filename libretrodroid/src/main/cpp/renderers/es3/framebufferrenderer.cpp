@@ -18,6 +18,7 @@
 #include "framebufferrenderer.h"
 #include "es3utils.h"
 #include "../../log.h"
+#include "../../utils/glstateguard.h"
 
 namespace libretrodroid {
 
@@ -42,8 +43,25 @@ void FramebufferRenderer::onNewFrame(const void *data, unsigned width, unsigned 
     if (data != nullptr && width > 0 && height > 0) {
         updateRenderedResolution(width, height);
     }
+    bool fboSizeMismatch = coreFramebuffers[0] == nullptr ||
+                           coreFramebuffers[0]->width != this->width ||
+                           coreFramebuffers[0]->height != this->height;
+    sizeChanged = sizeChanged || fboSizeMismatch;
 
     Renderer::onNewFrame(data, width, height, pitch);
+
+    if (!sizeChanged && !buffersDirty && !passesDirty) {
+        if (shaders.usesPrevFrame && hasValidFrame && coreFramebuffers[1] != nullptr) {
+            currentIndex = 1 - currentIndex;
+            hasPreviousFrame = true;
+        } else {
+            hasValidFrame = true;
+            hasPreviousFrame = false;
+        }
+        return;
+    }
+
+    ScopedGLStateGuard stateGuard(true, false, true);
 
     if (sizeChanged) {
         initializeBuffers();
@@ -93,8 +111,16 @@ std::unique_ptr<ES3Utils::Framebuffer> FramebufferRenderer::allocateCoreFramebuf
     );
 
     glBindFramebuffer(GL_FRAMEBUFFER, fb->framebuffer);
+    glDisable(GL_SCISSOR_TEST);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    if (depth) {
+        glDepthMask(GL_TRUE);
+    }
+    if (stencil) {
+        glStencilMask(0xFF);
+    }
     glClearColor(0.0F, 0.0F, 0.0F, 1.0F);
-    glClear(GL_COLOR_BUFFER_BIT | (depth ? GL_DEPTH_BUFFER_BIT : 0));
+    glClear(GL_COLOR_BUFFER_BIT | (depth ? GL_DEPTH_BUFFER_BIT : 0) | (stencil ? GL_STENCIL_BUFFER_BIT : 0));
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     return fb;
 }

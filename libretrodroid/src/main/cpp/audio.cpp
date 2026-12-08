@@ -29,11 +29,30 @@ namespace libretrodroid {
 Audio::Audio(double sampleRate, double refreshRate, bool preferLowLatencyAudio) {
     LOGI("Audio initialization has been called with input sample rate %.3f", sampleRate);
 
-    contentRefreshRate = refreshRate;
-    inputSampleRate = sampleRate;
+    contentRefreshRate = (std::isfinite(refreshRate) && refreshRate > 0.0) ? refreshRate : 60.0;
+    inputSampleRate = (std::isfinite(sampleRate) && sampleRate > 0.0) ? sampleRate : 44100.0;
     audioLatencySettings = findBestLatencySettings(preferLowLatencyAudio);
+    errorCallback = std::make_shared<ErrorCallbackProxy>(this);
     std::lock_guard<std::mutex> lock(controlMutex);
     initializeStreamLocked();
+}
+
+Audio::~Audio() {
+    shuttingDown.store(true, std::memory_order_release);
+    if (errorCallback != nullptr) {
+        errorCallback->detach();
+    }
+    std::lock_guard<std::mutex> lock(controlMutex);
+    streamActive.store(false, std::memory_order_release);
+    if (stream != nullptr) {
+        stream->requestStop();
+        latencyTuner.reset();
+        stream->close();
+        stream.reset();
+    } else {
+        latencyTuner.reset();
+    }
+    fifoBuffer.reset();
 }
 
 bool Audio::initializeStreamLocked() {
@@ -46,7 +65,7 @@ bool Audio::initializeStreamLocked() {
     builder.setDirection(oboe::Direction::Output);
     builder.setFormat(oboe::AudioFormat::I16);
     builder.setDataCallback(this);
-    builder.setErrorCallback(this);
+    builder.setErrorCallback(errorCallback);
 
     if (audioLatencySettings->useLowLatencyStream) {
         builder.setPerformanceMode(oboe::PerformanceMode::LowLatency);
@@ -62,8 +81,10 @@ bool Audio::initializeStreamLocked() {
         builder.setFramesPerCallback(outputCallbackFrames);
     }
 
-    oboe::Result result = builder.openManagedStream(stream);
-    if (result == oboe::Result::OK) {
+    std::shared_ptr<oboe::AudioStream> newStream = nullptr;
+    oboe::Result result = builder.openStream(newStream);
+    if (result == oboe::Result::OK && newStream != nullptr) {
+        stream = std::move(newStream);
         double streamRate = static_cast<double>(stream->getSampleRate());
         baseConversionFactor.store(
             streamRate > 0.0 ? (inputSampleRate / streamRate) : 1.0,
@@ -79,14 +100,15 @@ bool Audio::initializeStreamLocked() {
         return true;
     } else {
         LOGE("Failed to create stream. Error: %s", oboe::convertToText(result));
-        stream = nullptr;
-        latencyTuner = nullptr;
+        latencyTuner.reset();
+        stream.reset();
         return false;
     }
 }
 
-void Audio::updateTiming(double newSampleRate, double newRefreshRate) {
-    if (newSampleRate <= 0.0 || newRefreshRate <= 0.0) {
+void Audio::updateTiming(double newSampleRate, double newRefreshRate, bool rebuffer) {
+    if (!std::isfinite(newSampleRate) || newSampleRate <= 0.0 ||
+        !std::isfinite(newRefreshRate) || newRefreshRate <= 0.0) {
         return;
     }
     std::lock_guard<std::mutex> lock(controlMutex);
@@ -95,11 +117,16 @@ void Audio::updateTiming(double newSampleRate, double newRefreshRate) {
     if (stream != nullptr) {
         double streamRate = static_cast<double>(stream->getSampleRate());
         if (streamRate > 0.0) {
-            baseConversionFactor.store(inputSampleRate / streamRate, std::memory_order_relaxed);
+            baseConversionFactor.store(
+                inputSampleRate / streamRate,
+                rebuffer ? std::memory_order_relaxed : std::memory_order_release
+            );
         }
     }
-    prebuffering.store(true, std::memory_order_release);
-    resetPending.store(true, std::memory_order_release);
+    if (rebuffer) {
+        prebuffering.store(true, std::memory_order_release);
+        resetPending.store(true, std::memory_order_release);
+    }
 }
 
 std::unique_ptr<Audio::AudioLatencySettings> Audio::findBestLatencySettings(bool preferLowLatencyAudio) {
@@ -128,11 +155,14 @@ void Audio::start() {
 }
 
 void Audio::startLocked() {
-    if (stream != nullptr && stream->getState() != oboe::StreamState::Started) {
-        if (fifoBuffer) {
-            fifoBuffer->setReadCounter(fifoBuffer->getWriteCounter());
+    if (stream != nullptr) {
+        const auto state = stream->getState();
+        if (state != oboe::StreamState::Started) {
+            if (fifoBuffer && state != oboe::StreamState::Starting) {
+                fifoBuffer->setReadCounter(fifoBuffer->getWriteCounter());
+            }
+            lastCallbackTimeNs.store(0, std::memory_order_release);
         }
-        lastCallbackTimeNs.store(0, std::memory_order_release);
     }
     prebuffering.store(true, std::memory_order_release);
     resetPending.store(true, std::memory_order_release);
@@ -219,6 +249,7 @@ oboe::DataCallbackResult Audio::onAudioReady(oboe::AudioStream *oboeStream, void
         lastOutputL = 0.0f;
         lastOutputR = 0.0f;
         consecutiveUnderruns = 0;
+        resetTimeStretchState();
         prebuffering.store(true, std::memory_order_relaxed);
     }
 
@@ -235,40 +266,136 @@ oboe::DataCallbackResult Audio::onAudioReady(oboe::AudioStream *oboeStream, void
         consecutiveUnderruns = 0;
     }
 
-    if (available == 0) {
-        fadeOutputToSilence(outputArray, 0, numFrames, lastOutputL, lastOutputR);
-        consecutiveUnderruns++;
-        if (consecutiveUnderruns >= MAX_UNDERRUN_CALLBACKS_BEFORE_REBUFFER) {
-            prebuffering.store(true, std::memory_order_relaxed);
-            resetPending.store(true, std::memory_order_relaxed);
-        }
-        return oboe::DataCallbackResult::Continue;
-    }
-
     double dynamicBufferFactor = computeDynamicBufferConversionFactor(0.001 * numFrames);
-    double currentSpeed = playbackSpeed.load(std::memory_order_relaxed);
-    double finalConversionFactor =
-        baseConversionFactor.load(std::memory_order_relaxed) * dynamicBufferFactor * currentSpeed;
+    double currentSpeed = playbackSpeed.load(std::memory_order_acquire);
+    double baseFactor = baseConversionFactor.load(std::memory_order_acquire) * currentSpeed;
+    double finalConversionFactor = baseFactor * dynamicBufferFactor;
+    bool allowTimeStretch = (currentSpeed > 0.0 && currentSpeed <= 1.05);
 
-    int32_t underrunFrame = numFrames;
-    bool ok = resampler.resampleFromFifo(*fifoBuffer, outputArray, numFrames, finalConversionFactor, underrunFrame);
-
-    if (ok) {
-        lastOutputL = static_cast<float>(outputArray[(numFrames - 1) * 2]);
-        lastOutputR = static_cast<float>(outputArray[(numFrames - 1) * 2 + 1]);
-        consecutiveUnderruns = 0;
-    } else {
-        if (underrunFrame > 0) {
-            lastOutputL = static_cast<float>(outputArray[(underrunFrame - 1) * 2]);
-            lastOutputR = static_cast<float>(outputArray[(underrunFrame - 1) * 2 + 1]);
-        }
-        fadeOutputToSilence(outputArray, underrunFrame, numFrames, lastOutputL, lastOutputR);
-        if (fifoBuffer->getFullFramesAvailable() == 0) {
-            consecutiveUnderruns++;
-            if (consecutiveUnderruns >= MAX_UNDERRUN_CALLBACKS_BEFORE_REBUFFER) {
-                prebuffering.store(true, std::memory_order_relaxed);
-                resetPending.store(true, std::memory_order_relaxed);
+    int32_t outPos = 0;
+    while (outPos < numFrames) {
+        if (stretchOutCount > 0) {
+            int32_t copyFrames = std::min(numFrames - outPos, stretchOutCount);
+            const int16_t* src = &stretchOutBuf[stretchOutReadPos * 2];
+            std::memcpy(&outputArray[outPos * 2], src, static_cast<size_t>(copyFrames) * 2 * sizeof(int16_t));
+            if (!stretchActive) {
+                appendRecentOutput(src, copyFrames);
             }
+            stretchOutReadPos += copyFrames;
+            stretchOutCount -= copyFrames;
+            if (stretchOutCount == 0) {
+                stretchOutReadPos = 0;
+            }
+            outPos += copyFrames;
+            consecutiveUnderruns = 0;
+            lastOutputL = static_cast<float>(outputArray[(outPos - 1) * 2]);
+            lastOutputR = static_cast<float>(outputArray[(outPos - 1) * 2 + 1]);
+            continue;
+        }
+
+        int32_t curAvail = static_cast<int32_t>(fifoBuffer->getFullFramesAvailable());
+        double fill = capacity > 0 ? static_cast<double>(curAvail) / static_cast<double>(capacity) : 1.0;
+
+        if (stretchActive) {
+            if (!allowTimeStretch || fill >= 0.40) {
+                int32_t flushCount = std::max(0, stretchSrcCount - STRETCH_HOP_OUT);
+                flushCount = std::min(flushCount, STRETCH_OUT_CAPACITY);
+                if (flushCount > 0) {
+                    std::memcpy(
+                        stretchOutBuf.data(),
+                        &stretchSrcBuf[STRETCH_HOP_OUT * 2],
+                        static_cast<size_t>(flushCount) * 2 * sizeof(int16_t)
+                    );
+                    stretchOutReadPos = 0;
+                    stretchOutCount = flushCount;
+                }
+                stretchSrcCount = 0;
+                stretchActive = false;
+                continue;
+            }
+
+            double norm = std::clamp((fill - 0.10) / (0.32 - 0.10), 0.0, 1.0);
+            double tempo = 0.40 + 0.60 * norm;
+            if (generateStretchHop(*fifoBuffer, baseFactor, tempo)) {
+                continue;
+            }
+            // Genuine FIFO depletion (e.g., long load freeze): flush unplayed source tail then fade cleanly.
+            int32_t remainingSrc = std::max(0, stretchSrcCount - STRETCH_HOP_OUT);
+            if (remainingSrc > 0) {
+                int32_t copyFrames = std::min(numFrames - outPos, remainingSrc);
+                std::memcpy(
+                    &outputArray[outPos * 2],
+                    &stretchSrcBuf[STRETCH_HOP_OUT * 2],
+                    static_cast<size_t>(copyFrames) * 2 * sizeof(int16_t)
+                );
+                stretchSrcCount -= copyFrames;
+                if (copyFrames < remainingSrc) {
+                    std::memmove(
+                        &stretchSrcBuf[STRETCH_HOP_OUT * 2],
+                        &stretchSrcBuf[(STRETCH_HOP_OUT + copyFrames) * 2],
+                        static_cast<size_t>(remainingSrc - copyFrames) * 2 * sizeof(int16_t)
+                    );
+                }
+                outPos += copyFrames;
+                consecutiveUnderruns = 0;
+                lastOutputL = static_cast<float>(outputArray[(outPos - 1) * 2]);
+                lastOutputR = static_cast<float>(outputArray[(outPos - 1) * 2 + 1]);
+                continue;
+            }
+            stretchActive = false;
+            stretchSrcCount = 0;
+            fadeAndTrackUnderrun(outputArray, outPos, numFrames);
+            break;
+        }
+
+        if (allowTimeStretch && fill < 0.25 && stretchSrcCount >= STRETCH_SEQ_FRAMES) {
+            int32_t pulled = pullSourceFrames(
+                *fifoBuffer,
+                baseFactor,
+                STRETCH_SEQ_FRAMES + STRETCH_OVERLAP_FRAMES + STRETCH_HOP_OUT + STRETCH_SEEK_HALF
+            );
+            if (pulled >= STRETCH_OVERLAP_FRAMES && stretchSrcCount >= STRETCH_SEQ_FRAMES + STRETCH_OVERLAP_FRAMES) {
+                std::memcpy(
+                    stretchPrevTail.data(),
+                    &stretchSrcBuf[STRETCH_SEQ_FRAMES * 2],
+                    static_cast<size_t>(STRETCH_OVERLAP_FRAMES) * 2 * sizeof(int16_t)
+                );
+                int32_t shift = STRETCH_HOP_OUT - STRETCH_OVERLAP_FRAMES;
+                if (shift > 0 && stretchSrcCount > shift) {
+                    std::memmove(
+                        stretchSrcBuf.data(),
+                        &stretchSrcBuf[shift * 2],
+                        static_cast<size_t>(stretchSrcCount - shift) * 2 * sizeof(int16_t)
+                    );
+                    stretchSrcCount -= shift;
+                }
+                stretchOutReadPos = 0;
+                stretchOutCount = 0;
+                stretchActive = true;
+                continue;
+            }
+        }
+
+        if (curAvail == 0 || finalConversionFactor <= 0.0) {
+            fadeAndTrackUnderrun(outputArray, outPos, numFrames);
+            break;
+        }
+
+        int32_t remaining = numFrames - outPos;
+        int32_t underrunFrame = remaining;
+        bool ok = resampler.resampleFromFifo(*fifoBuffer, &outputArray[outPos * 2], remaining, finalConversionFactor, underrunFrame);
+        int32_t produced = ok ? remaining : underrunFrame;
+        if (produced > 0) {
+            appendRecentOutput(&outputArray[outPos * 2], produced);
+            lastOutputL = static_cast<float>(outputArray[(outPos + produced - 1) * 2]);
+            lastOutputR = static_cast<float>(outputArray[(outPos + produced - 1) * 2 + 1]);
+            outPos += produced;
+        }
+        if (ok) {
+            consecutiveUnderruns = 0;
+        } else {
+            fadeAndTrackUnderrun(outputArray, outPos, numFrames);
+            break;
         }
     }
 
@@ -277,6 +404,154 @@ oboe::DataCallbackResult Audio::onAudioReady(oboe::AudioStream *oboeStream, void
     }
 
     return oboe::DataCallbackResult::Continue;
+}
+
+void Audio::resetTimeStretchState() {
+    stretchSrcCount = 0;
+    stretchOutReadPos = 0;
+    stretchOutCount = 0;
+    stretchActive = false;
+    stretchPrevTail.fill(0);
+}
+
+void Audio::appendRecentOutput(const int16_t* samples, int32_t frames) {
+    if (samples == nullptr || frames <= 0) {
+        return;
+    }
+    if (frames >= STRETCH_SEQ_FRAMES) {
+        const int16_t* tail = &samples[(frames - STRETCH_SEQ_FRAMES) * 2];
+        std::memcpy(stretchSrcBuf.data(), tail, static_cast<size_t>(STRETCH_SEQ_FRAMES) * 2 * sizeof(int16_t));
+        stretchSrcCount = STRETCH_SEQ_FRAMES;
+        return;
+    }
+    int32_t keep = std::min(stretchSrcCount, STRETCH_SEQ_FRAMES - frames);
+    if (keep > 0 && keep < stretchSrcCount) {
+        std::memmove(
+            stretchSrcBuf.data(),
+            &stretchSrcBuf[(stretchSrcCount - keep) * 2],
+            static_cast<size_t>(keep) * 2 * sizeof(int16_t)
+        );
+    }
+    std::memcpy(
+        &stretchSrcBuf[keep * 2],
+        samples,
+        static_cast<size_t>(frames) * 2 * sizeof(int16_t)
+    );
+    stretchSrcCount = keep + frames;
+}
+
+int32_t Audio::pullSourceFrames(oboe::FifoBuffer& fifo, double factor, int32_t targetTotalFrames) {
+    if (factor <= 0.0 || stretchSrcCount >= targetTotalFrames) {
+        return 0;
+    }
+    int32_t wanted = std::min(targetTotalFrames - stretchSrcCount, STRETCH_SRC_CAPACITY - stretchSrcCount);
+    if (wanted <= 0) {
+        return 0;
+    }
+    int32_t fifoAvail = static_cast<int32_t>(fifo.getFullFramesAvailable());
+    int32_t safeMaxOut = static_cast<int32_t>(std::floor(std::max(0, fifoAvail - 16) / factor));
+    int32_t toPull = std::min(wanted, safeMaxOut);
+    if (toPull <= 0) {
+        return 0;
+    }
+    int32_t underrunFrame = toPull;
+    bool ok = resampler.resampleFromFifo(fifo, &stretchSrcBuf[stretchSrcCount * 2], toPull, factor, underrunFrame);
+    int32_t produced = ok ? toPull : underrunFrame;
+    stretchSrcCount += produced;
+    return produced;
+}
+
+bool Audio::generateStretchHop(oboe::FifoBuffer& fifo, double factor, double tempo) {
+    int32_t step = std::clamp(
+        static_cast<int32_t>(std::lround(tempo * static_cast<double>(STRETCH_HOP_OUT))),
+        320,
+        STRETCH_HOP_OUT
+    );
+    int32_t searchMin = std::max(0, step - STRETCH_SEEK_HALF);
+    int32_t searchMax = step + STRETCH_SEEK_HALF;
+
+    pullSourceFrames(fifo, factor, searchMax + STRETCH_SEQ_FRAMES);
+
+    int32_t maxPossiblePos = stretchSrcCount - STRETCH_SEQ_FRAMES;
+    if (maxPossiblePos < searchMin) {
+        return false;
+    }
+    searchMax = std::min(searchMax, maxPossiblePos);
+
+    int32_t maxAmp = 0;
+    for (int32_t i = 0; i < STRETCH_OVERLAP_FRAMES; i += 8) {
+        maxAmp = std::max(maxAmp, std::abs(static_cast<int32_t>(stretchPrevTail[i * 2])));
+        maxAmp = std::max(maxAmp, std::abs(static_cast<int32_t>(stretchPrevTail[i * 2 + 1])));
+    }
+
+    int32_t bestPos = std::clamp(step, searchMin, searchMax);
+    if (maxAmp >= 16) {
+        int64_t bestSad = INT64_MAX;
+        for (int32_t pos = searchMin; pos <= searchMax; pos += 4) {
+            int64_t sad = 0;
+            const int16_t* cand = &stretchSrcBuf[pos * 2];
+            for (int32_t k = 0; k < STRETCH_OVERLAP_FRAMES; k += 4) {
+                sad += std::abs(static_cast<int32_t>(stretchPrevTail[k * 2]) - cand[k * 2])
+                     + std::abs(static_cast<int32_t>(stretchPrevTail[k * 2 + 1]) - cand[k * 2 + 1]);
+            }
+            if (sad < bestSad) {
+                bestSad = sad;
+                bestPos = pos;
+            }
+        }
+        int32_t coarsePos = bestPos;
+        int32_t minRefine = std::max(searchMin, coarsePos - 3);
+        int32_t maxRefine = std::min(searchMax, coarsePos + 3);
+        bestSad = INT64_MAX;
+        for (int32_t pos = minRefine; pos <= maxRefine; ++pos) {
+            int64_t sad = 0;
+            const int16_t* cand = &stretchSrcBuf[pos * 2];
+            for (int32_t k = 0; k < STRETCH_OVERLAP_FRAMES; k += 2) {
+                sad += std::abs(static_cast<int32_t>(stretchPrevTail[k * 2]) - cand[k * 2])
+                     + std::abs(static_cast<int32_t>(stretchPrevTail[k * 2 + 1]) - cand[k * 2 + 1]);
+            }
+            if (sad < bestSad) {
+                bestSad = sad;
+                bestPos = pos;
+            }
+        }
+    }
+
+    constexpr float kPi = 3.14159265358979f;
+    const int16_t* chosen = &stretchSrcBuf[bestPos * 2];
+    for (int32_t i = 0; i < STRETCH_OVERLAP_FRAMES; ++i) {
+        float w = 0.5f * (1.0f - std::cos(kPi * (i + 0.5f) / static_cast<float>(STRETCH_OVERLAP_FRAMES)));
+        float outL = (1.0f - w) * stretchPrevTail[i * 2] + w * chosen[i * 2];
+        float outR = (1.0f - w) * stretchPrevTail[i * 2 + 1] + w * chosen[i * 2 + 1];
+        stretchOutBuf[i * 2] = static_cast<int16_t>(std::lroundf(outL));
+        stretchOutBuf[i * 2 + 1] = static_cast<int16_t>(std::lroundf(outR));
+    }
+
+    int32_t bodyFrames = STRETCH_HOP_OUT - STRETCH_OVERLAP_FRAMES;
+    std::memcpy(
+        &stretchOutBuf[STRETCH_OVERLAP_FRAMES * 2],
+        &chosen[STRETCH_OVERLAP_FRAMES * 2],
+        static_cast<size_t>(bodyFrames) * 2 * sizeof(int16_t)
+    );
+
+    std::memcpy(
+        stretchPrevTail.data(),
+        &chosen[STRETCH_HOP_OUT * 2],
+        static_cast<size_t>(STRETCH_OVERLAP_FRAMES) * 2 * sizeof(int16_t)
+    );
+
+    if (bestPos > 0) {
+        std::memmove(
+            stretchSrcBuf.data(),
+            &stretchSrcBuf[bestPos * 2],
+            static_cast<size_t>(stretchSrcCount - bestPos) * 2 * sizeof(int16_t)
+        );
+        stretchSrcCount -= bestPos;
+    }
+
+    stretchOutReadPos = 0;
+    stretchOutCount = STRETCH_HOP_OUT;
+    return true;
 }
 
 double Audio::computeDynamicBufferConversionFactor(double dt) {
@@ -317,15 +592,28 @@ void Audio::fadeOutputToSilence(
     }
 }
 
-void Audio::onErrorAfterClose(oboe::AudioStream* oldStream, oboe::Result result) {
-    AudioStreamErrorCallback::onErrorAfterClose(oldStream, result);
+void Audio::fadeAndTrackUnderrun(int16_t* outputArray, int32_t startFrame, int32_t numFrames) {
+    fadeOutputToSilence(outputArray, startFrame, numFrames, lastOutputL, lastOutputR);
+    if (fifoBuffer && fifoBuffer->getFullFramesAvailable() == 0 &&
+        ++consecutiveUnderruns >= MAX_UNDERRUN_CALLBACKS_BEFORE_REBUFFER) {
+        prebuffering.store(true, std::memory_order_relaxed);
+        resetPending.store(true, std::memory_order_relaxed);
+    }
+}
+
+void Audio::handleStreamErrorAfterClose(oboe::AudioStream* oldStream, oboe::Result result) {
     LOGI("Stream error in oboe::onErrorAfterClose %s", oboe::convertToText(result));
 
-    if (result != oboe::Result::ErrorDisconnected) {
+    if (result != oboe::Result::ErrorDisconnected || shuttingDown.load(std::memory_order_acquire)) {
         return;
     }
 
     std::lock_guard<std::mutex> lock(controlMutex);
+    if (shuttingDown.load(std::memory_order_acquire) || stream.get() != oldStream) {
+        return;
+    }
+    latencyTuner.reset();
+    stream.reset();
     initializeStreamLocked();
     if (streamActive.load(std::memory_order_acquire)) {
         startLocked();

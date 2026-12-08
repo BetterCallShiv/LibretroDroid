@@ -31,8 +31,29 @@
 
 namespace libretrodroid {
 
-class Audio: public oboe::AudioStreamDataCallback, oboe::AudioStreamErrorCallback {
+class Audio: public oboe::AudioStreamDataCallback {
 private:
+    class ErrorCallbackProxy : public oboe::AudioStreamErrorCallback {
+    public:
+        explicit ErrorCallbackProxy(Audio* owner) : owner(owner) {}
+
+        void detach() {
+            std::lock_guard<std::mutex> lock(mutex);
+            owner = nullptr;
+        }
+
+        void onErrorAfterClose(oboe::AudioStream* oldStream, oboe::Result result) override {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (owner != nullptr) {
+                owner->handleStreamErrorAfterClose(oldStream, result);
+            }
+        }
+
+    private:
+        std::mutex mutex;
+        Audio* owner = nullptr;
+    };
+
     struct AudioLatencySettings {
         unsigned bufferSizeInVideoFrames;
         bool useLowLatencyStream;
@@ -43,11 +64,11 @@ private:
 
 public:
     Audio(double sampleRate, double refreshRate, bool preferLowLatencyAudio);
-    ~Audio() override = default;
+    ~Audio() override;
 
     void start();
     void stop();
-    void updateTiming(double newSampleRate, double newRefreshRate);
+    void updateTiming(double newSampleRate, double newRefreshRate, bool rebuffer = true);
 
     oboe::DataCallbackResult onAudioReady(
         oboe::AudioStream *oboeStream,
@@ -55,7 +76,7 @@ public:
         int32_t numFrames
     ) override;
 
-    void onErrorAfterClose(oboe::AudioStream *oldStream, oboe::Result result) override;
+    void handleStreamErrorAfterClose(oboe::AudioStream *oldStream, oboe::Result result);
 
 public:
     void write(const int16_t *data, size_t frames);
@@ -65,6 +86,11 @@ public:
 private:
     static int32_t roundToEven(int32_t x);
     static void fadeOutputToSilence(int16_t* outputArray, int32_t startFrame, int32_t numFrames, float& lastL, float& lastR);
+    void fadeAndTrackUnderrun(int16_t* outputArray, int32_t startFrame, int32_t numFrames);
+    void appendRecentOutput(const int16_t* samples, int32_t frames);
+    int32_t pullSourceFrames(oboe::FifoBuffer& fifo, double factor, int32_t targetTotalFrames);
+    bool generateStretchHop(oboe::FifoBuffer& fifo, double factor, double tempo);
+    void resetTimeStretchState();
     double computeDynamicBufferConversionFactor(double dt);
     int32_t computeAudioBufferSize();
     bool initializeStreamLocked();
@@ -82,7 +108,8 @@ private:
     SincResampler resampler;
     std::unique_ptr<oboe::FifoBuffer> fifoBuffer = nullptr;
 
-    oboe::ManagedStream stream = nullptr;
+    std::shared_ptr<ErrorCallbackProxy> errorCallback = nullptr;
+    std::shared_ptr<oboe::AudioStream> stream = nullptr;
     std::unique_ptr<oboe::LatencyTuner> latencyTuner = nullptr;
 
     std::atomic<bool> streamActive { false };
@@ -97,12 +124,27 @@ private:
 
     static constexpr int64_t CALLBACK_STALL_THRESHOLD_NS = 500000000LL;
     static constexpr int32_t MAX_UNDERRUN_CALLBACKS_BEFORE_REBUFFER = 4;
+    static constexpr int32_t STRETCH_SEQ_FRAMES = 1200;
+    static constexpr int32_t STRETCH_OVERLAP_FRAMES = 384;
+    static constexpr int32_t STRETCH_HOP_OUT = STRETCH_SEQ_FRAMES - STRETCH_OVERLAP_FRAMES;
+    static constexpr int32_t STRETCH_SEEK_HALF = 256;
+    static constexpr int32_t STRETCH_SRC_CAPACITY = 8192;
+    static constexpr int32_t STRETCH_OUT_CAPACITY = 2048;
 
     double errorIntegral = 0.0;
     float lastOutputL = 0.0f;
     float lastOutputR = 0.0f;
     int32_t consecutiveUnderruns = 0;
     std::atomic<int64_t> lastCallbackTimeNs { 0 };
+    std::atomic<bool> shuttingDown { false };
+
+    std::array<int16_t, STRETCH_SRC_CAPACITY * 2> stretchSrcBuf {};
+    int32_t stretchSrcCount = 0;
+    std::array<int16_t, STRETCH_OVERLAP_FRAMES * 2> stretchPrevTail {};
+    std::array<int16_t, STRETCH_OUT_CAPACITY * 2> stretchOutBuf {};
+    int32_t stretchOutReadPos = 0;
+    int32_t stretchOutCount = 0;
+    bool stretchActive = false;
 
     std::unique_ptr<AudioLatencySettings> audioLatencySettings;
 };

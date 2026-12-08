@@ -26,7 +26,9 @@
 #include <cmath>
 #include <EGL/egl.h>
 #include <unordered_map>
+#include <unordered_set>
 #include <array>
+#include <mutex>
 
 #include "../../libretro-common/include/libretro.h"
 #include "log.h"
@@ -65,6 +67,8 @@ public:
         retro_hw_get_current_framebuffer_t required_callback_get_current_framebuffer
     );
 
+    void setHWGLESVersion(unsigned majorVersion, unsigned minorVersion);
+
     void deinitialize();
 
     void updateVariable(const std::string &key, const std::string &value);
@@ -84,7 +88,7 @@ public:
     retro_hw_context_reset_t getHwContextReset() const;
     retro_hw_context_reset_t getHwContextDestroy() const;
 
-    struct retro_disk_control_callback* getRetroDiskControlCallback() const;
+    const struct retro_disk_control_ext_callback* getRetroDiskControlCallback() const;
 
     int getPixelFormat() const;
     bool isUseHwAcceleration() const;
@@ -131,7 +135,8 @@ private:
 private:
     retro_hw_context_reset_t hw_context_reset = nullptr;
     retro_hw_context_reset_t hw_context_destroy = nullptr;
-    struct retro_disk_control_callback *retro_disk_control_callback = nullptr;
+    struct retro_disk_control_ext_callback retro_disk_control_callback{};
+    bool hasDiskControlCallback = false;
 
     std::string savesDirectory;
     std::string systemDirectory;
@@ -141,6 +146,8 @@ private:
     bool enableMicrophone = false;
 
     int pixelFormat = RETRO_PIXEL_FORMAT_RGB565;
+    unsigned hwGLESMajorVersion = 3;
+    unsigned hwGLESMinorVersion = 0;
     bool useHWAcceleration = false;
     bool useDepth = false;
     bool useStencil = false;
@@ -160,7 +167,9 @@ private:
 
     std::array<libretrodroid::RumbleState, 4> rumbleStates;
 
+    mutable std::mutex variablesMutex;
     std::unordered_map<std::string, struct Variable> variables;
+    std::unordered_set<std::string> variableValuePool;
     bool dirtyVariables = false;
 
     std::vector<std::vector<struct Controller>> controllers;
