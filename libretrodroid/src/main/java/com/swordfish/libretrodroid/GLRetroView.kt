@@ -646,9 +646,11 @@ class GLRetroView(
                 drainPendingActiveGLTasks()
             }
             if (isEmulationReady) {
-                LibretroDroid.step(this@GLRetroView)
+                val stepped = LibretroDroid.stepFrame(this@GLRetroView)
                 publishDisplayAspectRatio()
-                retroGLEventsSubject.tryEmit(GLRetroEvents.FrameRendered)
+                if (stepped) {
+                    retroGLEventsSubject.tryEmit(GLRetroEvents.FrameRendered)
+                }
             }
         }
 

@@ -100,6 +100,7 @@ public:
     );
     void resume();
     void step();
+    bool stepFrame();
     void pause();
     void destroy();
 

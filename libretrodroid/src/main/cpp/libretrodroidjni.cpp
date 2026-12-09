@@ -640,12 +640,8 @@ JNIEXPORT void JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_pause(
     }
 }
 
-JNIEXPORT void JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_step(
-    JNIEnv* env,
-    jclass obj,
-    jobject glRetroView
-) {
-    LibretroDroid::getInstance().step();
+static bool runStepWithCallbacks(JNIEnv* env, jobject glRetroView) {
+    bool stepped = LibretroDroid::getInstance().stepFrame();
 
     if (LibretroDroid::getInstance().requiresVideoRefresh()) {
         LibretroDroid::getInstance().clearRequiresVideoRefresh();
@@ -658,19 +654,19 @@ JNIEXPORT void JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_step(
             env->DeleteLocalRef(cls);
         }
         if (env->ExceptionCheck()) {
-            return;
+            return stepped;
         }
     }
 
     if (LibretroDroid::getInstance().isRumbleEnabled()) {
         jclass cls = env->GetObjectClass(glRetroView);
         if (cls == nullptr) {
-            return;
+            return stepped;
         }
         jmethodID sendRumbleStrengthMethodID = env->GetMethodID(cls, "sendRumbleEvent", "(IFF)V");
         env->DeleteLocalRef(cls);
         if (sendRumbleStrengthMethodID == nullptr || env->ExceptionCheck()) {
-            return;
+            return stepped;
         }
         LibretroDroid::getInstance().handleRumbleUpdates([&](int port, float weak, float strong) {
             if (!env->ExceptionCheck()) {
@@ -678,6 +674,24 @@ JNIEXPORT void JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_step(
             }
         });
     }
+
+    return stepped;
+}
+
+JNIEXPORT void JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_step(
+    JNIEnv* env,
+    jclass obj,
+    jobject glRetroView
+) {
+    runStepWithCallbacks(env, glRetroView);
+}
+
+JNIEXPORT jboolean JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_stepFrame(
+    JNIEnv* env,
+    jclass obj,
+    jobject glRetroView
+) {
+    return runStepWithCallbacks(env, glRetroView) ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT void JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_setRumbleEnabled(

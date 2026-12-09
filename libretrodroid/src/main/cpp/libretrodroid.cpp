@@ -649,10 +649,14 @@ void LibretroDroid::pause() {
 }
 
 void LibretroDroid::step() {
+    stepFrame();
+}
+
+bool LibretroDroid::stepFrame() {
     std::lock_guard<std::mutex> lock(coreLock);
 
     if (!gameLoaded || !core) {
-        return;
+        return false;
     }
 
     LOGD("Stepping into retro_run()");
@@ -764,12 +768,13 @@ void LibretroDroid::step() {
 
         if (std::abs(newFps - currentContentFps) > 1e-4 ||
             std::abs(newSampleRate - currentCoreSampleRate) > 0.5) {
+            bool sampleRateChanged = std::abs(newSampleRate - currentCoreSampleRate) > 0.5;
             currentContentFps = newFps;
             currentCoreSampleRate = newSampleRate;
             fpsSync = std::make_unique<FPSSync>(currentContentFps, screenRefreshRate);
             if (audio) {
                 double inputSampleRate = currentCoreSampleRate * fpsSync->getTimeStretchFactor();
-                audio->updateTiming(inputSampleRate, currentContentFps);
+                audio->updateTiming(inputSampleRate, currentContentFps, sampleRateChanged);
             }
         }
     }
@@ -804,6 +809,8 @@ void LibretroDroid::step() {
         video->updateRotation(Environment::getInstance().getScreenRotation());
         dirtyVideo = true;
     }
+
+    return frames > 0;
 }
 
 float LibretroDroid::getAspectRatio() {
@@ -932,7 +939,7 @@ void LibretroDroid::updateRefreshRate(float refreshRate) {
         fpsSync = std::make_unique<FPSSync>(currentContentFps, screenRefreshRate);
         if (audio) {
             double inputSampleRate = currentCoreSampleRate * fpsSync->getTimeStretchFactor();
-            audio->updateTiming(inputSampleRate, currentContentFps);
+            audio->updateTiming(inputSampleRate, currentContentFps, false);
             updateAudioSampleRateMultiplier();
         }
     }

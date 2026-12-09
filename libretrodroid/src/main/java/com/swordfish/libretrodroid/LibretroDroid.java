@@ -132,6 +132,7 @@ public class LibretroDroid {
     public static native void destroy();
 
     public static native void step(GLRetroView retroView);
+    public static native boolean stepFrame(GLRetroView retroView);
 
     public static native void reset();
 

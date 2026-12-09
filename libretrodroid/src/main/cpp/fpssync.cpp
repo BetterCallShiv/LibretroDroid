@@ -47,6 +47,9 @@ unsigned FPSSync::advanceFrames() {
 
     if (useVSync) {
         if (emaFramePeriod >= frameDuration * 0.84) {
+            if (elapsed >= frameDuration * 1.65 && emaFramePeriod < frameDuration * 1.35) {
+                return std::min(2u, static_cast<unsigned>(std::floor((elapsed + frameDuration * 0.25) / frameDuration)));
+            }
             return 1;
         }
         useVSync = false;
@@ -71,10 +74,7 @@ unsigned FPSSync::advanceFrames() {
         recoveryStableFrames = 0;
     }
 
-    // If a single frame already overran the active pacing interval (GPU/CPU bound),
-    // do not queue catch-up multi-steps that double-render and worsen stalls.
-    const double overrunInterval = std::max(frameDuration, 1.0 / screenRefreshRate);
-    if (elapsed >= overrunInterval * 1.15) {
+    if (emaFramePeriod >= frameDuration * 1.35 && elapsed >= frameDuration * 1.35) {
         accumulatedSeconds = 0.0;
         return 1;
     }

@@ -91,7 +91,7 @@ private:
     int32_t pullSourceFrames(oboe::FifoBuffer& fifo, double factor, int32_t targetTotalFrames);
     bool generateStretchHop(oboe::FifoBuffer& fifo, double factor, double tempo);
     void resetTimeStretchState();
-    double computeDynamicBufferConversionFactor(double dt);
+    double computeDynamicBufferConversionFactor(double dt, bool freezeIntegral);
     int32_t computeAudioBufferSize();
     bool initializeStreamLocked();
     void startLocked();
@@ -124,10 +124,11 @@ private:
 
     static constexpr int64_t CALLBACK_STALL_THRESHOLD_NS = 500000000LL;
     static constexpr int32_t MAX_UNDERRUN_CALLBACKS_BEFORE_REBUFFER = 4;
-    static constexpr int32_t STRETCH_SEQ_FRAMES = 1200;
-    static constexpr int32_t STRETCH_OVERLAP_FRAMES = 384;
+    static constexpr int32_t STRETCH_SEQ_FRAMES = 640;
+    static constexpr int32_t STRETCH_OVERLAP_FRAMES = 192;
     static constexpr int32_t STRETCH_HOP_OUT = STRETCH_SEQ_FRAMES - STRETCH_OVERLAP_FRAMES;
-    static constexpr int32_t STRETCH_SEEK_HALF = 256;
+    static constexpr int32_t STRETCH_MIN_HOP = 192;
+    static constexpr int32_t STRETCH_SEEK_HALF = 128;
     static constexpr int32_t STRETCH_SRC_CAPACITY = 8192;
     static constexpr int32_t STRETCH_OUT_CAPACITY = 2048;
 

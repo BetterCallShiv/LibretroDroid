@@ -256,7 +256,7 @@ oboe::DataCallbackResult Audio::onAudioReady(oboe::AudioStream *oboeStream, void
     int32_t capacity = static_cast<int32_t>(fifoBuffer->getBufferCapacityInFrames());
     int32_t available = static_cast<int32_t>(fifoBuffer->getFullFramesAvailable());
 
-    int32_t targetPrebuffer = std::max<int32_t>(capacity / 3, 16);
+    int32_t targetPrebuffer = std::max<int32_t>(capacity / 2, 16);
     if (prebuffering.load(std::memory_order_relaxed)) {
         if (available < targetPrebuffer) {
             std::memset(outputArray, 0, static_cast<size_t>(numFrames) * 2 * sizeof(int16_t));
@@ -266,7 +266,7 @@ oboe::DataCallbackResult Audio::onAudioReady(oboe::AudioStream *oboeStream, void
         consecutiveUnderruns = 0;
     }
 
-    double dynamicBufferFactor = computeDynamicBufferConversionFactor(0.001 * numFrames);
+    double dynamicBufferFactor = computeDynamicBufferConversionFactor(0.001 * numFrames, stretchActive);
     double currentSpeed = playbackSpeed.load(std::memory_order_acquire);
     double baseFactor = baseConversionFactor.load(std::memory_order_acquire) * currentSpeed;
     double finalConversionFactor = baseFactor * dynamicBufferFactor;
@@ -297,7 +297,7 @@ oboe::DataCallbackResult Audio::onAudioReady(oboe::AudioStream *oboeStream, void
         double fill = capacity > 0 ? static_cast<double>(curAvail) / static_cast<double>(capacity) : 1.0;
 
         if (stretchActive) {
-            if (!allowTimeStretch || fill >= 0.40) {
+            if (!allowTimeStretch || fill >= 0.28) {
                 int32_t flushCount = std::max(0, stretchSrcCount - STRETCH_HOP_OUT);
                 flushCount = std::min(flushCount, STRETCH_OUT_CAPACITY);
                 if (flushCount > 0) {
@@ -314,8 +314,8 @@ oboe::DataCallbackResult Audio::onAudioReady(oboe::AudioStream *oboeStream, void
                 continue;
             }
 
-            double norm = std::clamp((fill - 0.10) / (0.32 - 0.10), 0.0, 1.0);
-            double tempo = 0.40 + 0.60 * norm;
+            double norm = std::clamp((fill - 0.05) / (0.24 - 0.05), 0.0, 1.0);
+            double tempo = 0.68 + 0.30 * norm;
             if (generateStretchHop(*fifoBuffer, baseFactor, tempo)) {
                 continue;
             }
@@ -348,31 +348,35 @@ oboe::DataCallbackResult Audio::onAudioReady(oboe::AudioStream *oboeStream, void
             break;
         }
 
-        if (allowTimeStretch && fill < 0.25 && stretchSrcCount >= STRETCH_SEQ_FRAMES) {
-            int32_t pulled = pullSourceFrames(
-                *fifoBuffer,
-                baseFactor,
-                STRETCH_SEQ_FRAMES + STRETCH_OVERLAP_FRAMES + STRETCH_HOP_OUT + STRETCH_SEEK_HALF
-            );
-            if (pulled >= STRETCH_OVERLAP_FRAMES && stretchSrcCount >= STRETCH_SEQ_FRAMES + STRETCH_OVERLAP_FRAMES) {
-                std::memcpy(
-                    stretchPrevTail.data(),
-                    &stretchSrcBuf[STRETCH_SEQ_FRAMES * 2],
-                    static_cast<size_t>(STRETCH_OVERLAP_FRAMES) * 2 * sizeof(int16_t)
+        if (allowTimeStretch && fill < 0.16 && stretchSrcCount >= STRETCH_SEQ_FRAMES && baseFactor > 0.0) {
+            int32_t safePullAvail = static_cast<int32_t>(std::floor(std::max(0, curAvail - 16) / baseFactor));
+            int32_t minPullForFirstHop = STRETCH_OVERLAP_FRAMES + (STRETCH_HOP_OUT - STRETCH_SEEK_HALF);
+            if (safePullAvail >= minPullForFirstHop) {
+                int32_t pulled = pullSourceFrames(
+                    *fifoBuffer,
+                    baseFactor,
+                    STRETCH_SEQ_FRAMES + STRETCH_OVERLAP_FRAMES + STRETCH_HOP_OUT
                 );
-                int32_t shift = STRETCH_HOP_OUT - STRETCH_OVERLAP_FRAMES;
-                if (shift > 0 && stretchSrcCount > shift) {
+                if (pulled >= minPullForFirstHop &&
+                    stretchSrcCount >= STRETCH_SEQ_FRAMES + STRETCH_OVERLAP_FRAMES) {
+                    std::memcpy(
+                        stretchPrevTail.data(),
+                        &stretchSrcBuf[STRETCH_SEQ_FRAMES * 2],
+                        static_cast<size_t>(STRETCH_OVERLAP_FRAMES) * 2 * sizeof(int16_t)
+                    );
+                    constexpr int32_t shift = STRETCH_SEQ_FRAMES - STRETCH_HOP_OUT;
+                    static_assert(shift == STRETCH_OVERLAP_FRAMES, "Stretch seam must stay aligned");
                     std::memmove(
                         stretchSrcBuf.data(),
                         &stretchSrcBuf[shift * 2],
                         static_cast<size_t>(stretchSrcCount - shift) * 2 * sizeof(int16_t)
                     );
                     stretchSrcCount -= shift;
+                    stretchOutReadPos = 0;
+                    stretchOutCount = 0;
+                    stretchActive = true;
+                    continue;
                 }
-                stretchOutReadPos = 0;
-                stretchOutCount = 0;
-                stretchActive = true;
-                continue;
             }
         }
 
@@ -464,7 +468,7 @@ int32_t Audio::pullSourceFrames(oboe::FifoBuffer& fifo, double factor, int32_t t
 bool Audio::generateStretchHop(oboe::FifoBuffer& fifo, double factor, double tempo) {
     int32_t step = std::clamp(
         static_cast<int32_t>(std::lround(tempo * static_cast<double>(STRETCH_HOP_OUT))),
-        320,
+        STRETCH_MIN_HOP,
         STRETCH_HOP_OUT
     );
     int32_t searchMin = std::max(0, step - STRETCH_SEEK_HALF);
@@ -554,14 +558,18 @@ bool Audio::generateStretchHop(oboe::FifoBuffer& fifo, double factor, double tem
     return true;
 }
 
-double Audio::computeDynamicBufferConversionFactor(double dt) {
+double Audio::computeDynamicBufferConversionFactor(double dt, bool freezeIntegral) {
     double framesCapacityInBuffer = fifoBuffer->getBufferCapacityInFrames();
     double framesAvailableInBuffer = fifoBuffer->getFullFramesAvailable();
 
     double errorMeasure = (framesCapacityInBuffer - 2.0 * framesAvailableInBuffer) / framesCapacityInBuffer;
 
     double maxIntegral = maxi / ki;
-    errorIntegral = std::clamp(errorIntegral + errorMeasure * dt, -maxIntegral, maxIntegral);
+    if (freezeIntegral) {
+        errorIntegral *= 0.85;
+    } else {
+        errorIntegral = std::clamp(errorIntegral + errorMeasure * dt, -maxIntegral, maxIntegral);
+    }
 
     double proportionalAdjustment = std::clamp(kp * errorMeasure, -maxp, maxp);
     double integralAdjustment = std::clamp(ki * errorIntegral, -maxi, maxi);
