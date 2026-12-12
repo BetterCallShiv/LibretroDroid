@@ -31,6 +31,7 @@ import android.view.Display
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.SurfaceView
 import android.view.WindowManager
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleObserver
@@ -59,17 +60,17 @@ import kotlin.properties.Delegates
 class GLRetroView(
     context: Context,
     private val data: GLRetroViewData,
-) : GLSurfaceView(context), LifecycleObserver {
+) : GLSurfaceView(context), RetroView {
 
-    var audioEnabled: Boolean by Delegates.observable(true) { _, _, value ->
+    override var audioEnabled: Boolean by Delegates.observable(true) { _, _, value ->
         LibretroDroid.setAudioEnabled(value)
     }
 
-    var frameSpeed: Int by Delegates.observable(1) { _, _, value ->
+    override var frameSpeed: Int by Delegates.observable(1) { _, _, value ->
         LibretroDroid.setFrameSpeed(value)
     }
 
-    var shader: ShaderConfig by Delegates.observable(data.shader) { _, _, value ->
+    override var shader: ShaderConfig by Delegates.observable(data.shader) { _, _, value ->
         val resolved = buildShader(value)
         queueEvent {
             LibretroDroid.setShaderConfig(resolved)
@@ -77,27 +78,27 @@ class GLRetroView(
         requestRender()
     }
 
-    var viewport: RectF by Delegates.observable(RectF(0f, 0f, 1f, 1f)) { _, _, value ->
+    override var viewport: RectF by Delegates.observable(RectF(0f, 0f, 1f, 1f)) { _, _, value ->
         runOnEmulationThread(true) {
             LibretroDroid.setViewport(value.left, value.top, value.width(), value.height())
         }
     }
 
-    var viewportAlignment: ViewportAlignment by Delegates.observable(ViewportAlignment.CENTER) { _, _, value ->
+    override var viewportAlignment: ViewportAlignment by Delegates.observable(ViewportAlignment.CENTER) { _, _, value ->
         queueEvent {
             LibretroDroid.setViewportAlignment(value.value)
         }
         requestRender()
     }
 
-    var aspectRatioMode: AspectRatioMode by Delegates.observable(data.aspectRatioMode) { _, _, value ->
+    override var aspectRatioMode: AspectRatioMode by Delegates.observable(data.aspectRatioMode) { _, _, value ->
         runOnEmulationThread(true) {
             LibretroDroid.setAspectRatioMode(value.value)
         }
         requestRender()
     }
 
-    var overscanCrop: RectF by Delegates.observable(data.overscanCrop) { _, _, value ->
+    override var overscanCrop: RectF by Delegates.observable(data.overscanCrop) { _, _, value ->
         queueEvent {
             LibretroDroid.setOverscanCrop(value.left, value.top, value.right, value.bottom)
             publishDisplayAspectRatio()
@@ -233,6 +234,13 @@ class GLRetroView(
         super.queueEvent(r)
     }
 
+    override val surfaceView: SurfaceView
+        get() = this
+
+    override fun queueRenderEvent(r: Runnable) {
+        queueEvent(r)
+    }
+
     override fun onDetachedFromWindow() {
         isDestroyed = true
         cancelPendingTasks(pendingActiveGLTasks)
@@ -312,11 +320,11 @@ class GLRetroView(
         }
     }
 
-    fun sendKeyEvent(action: Int, keyCode: Int, port: Int = 0) {
+    override fun sendKeyEvent(action: Int, keyCode: Int, port: Int) {
         queueEvent { LibretroDroid.onKeyEvent(port, action, keyCode) }
     }
 
-    fun sendMotionEvent(source: Int, xAxis: Float, yAxis: Float, port: Int = 0) {
+    override fun sendMotionEvent(source: Int, xAxis: Float, yAxis: Float, port: Int) {
         queueEvent { LibretroDroid.onMotionEvent(port, source, xAxis, yAxis) }
     }
 
@@ -408,13 +416,13 @@ class GLRetroView(
         return PointF(x, y)
     }
 
-    fun canSerializeState(useEmulationThread: Boolean = true): Boolean {
+    override fun canSerializeState(useEmulationThread: Boolean): Boolean {
         return runOnEmulationThread(useEmulationThread) {
             LibretroDroid.canSerializeState()
         }
     }
 
-    fun serializeState(useEmulationThread: Boolean = true): ByteArray {
+    override fun serializeState(useEmulationThread: Boolean): ByteArray {
         return runOnActiveGLThread(useEmulationThread, 5000L, ByteArray(0)) {
             LibretroDroid.serializeState()
         }
@@ -425,7 +433,7 @@ class GLRetroView(
      * have a bound EGL context, falling back to direct serialization only if the wait times out or
      * rendering is already paused (native code refuses HW off-context serialization safely).
      */
-    fun serializeStateIfReady(timeoutMs: Long = 1000L): ByteArray {
+    override fun serializeStateIfReady(timeoutMs: Long): ByteArray {
         if (Thread.currentThread().name.startsWith("GLThread")) {
             return LibretroDroid.serializeState()
         }
@@ -440,87 +448,87 @@ class GLRetroView(
         return LibretroDroid.serializeState()
     }
 
-    fun setCheat(index: Int, enable: Boolean, code: String, useEmulationThread: Boolean = true) {
+    override fun setCheat(index: Int, enable: Boolean, code: String, useEmulationThread: Boolean) {
         runOnEmulationThread(useEmulationThread) {
             LibretroDroid.setCheat(index, enable, code)
         }
     }
 
-    fun unserializeState(data: ByteArray, useEmulationThread: Boolean = true): Boolean {
+    override fun unserializeState(data: ByteArray, useEmulationThread: Boolean): Boolean {
         return runOnActiveGLThread(useEmulationThread, 5000L, false) {
             LibretroDroid.unserializeState(data)
         }
     }
 
-    fun serializeSRAM(useEmulationThread: Boolean = true): ByteArray {
+    override fun serializeSRAM(useEmulationThread: Boolean): ByteArray {
         return runOnEmulationThread(useEmulationThread) {
             LibretroDroid.serializeSRAM()
         }
     }
 
-    fun unserializeSRAM(data: ByteArray, useEmulationThread: Boolean = true): Boolean {
+    override fun unserializeSRAM(data: ByteArray, useEmulationThread: Boolean): Boolean {
         return runOnEmulationThread(useEmulationThread) {
             LibretroDroid.unserializeSRAM(data)
         }
     }
 
-    fun serializeRTC(useEmulationThread: Boolean = true): ByteArray {
+    override fun serializeRTC(useEmulationThread: Boolean): ByteArray {
         return runOnEmulationThread(useEmulationThread) {
             LibretroDroid.serializeRTC()
         }
     }
 
-    fun unserializeRTC(data: ByteArray, useEmulationThread: Boolean = true): Boolean {
+    override fun unserializeRTC(data: ByteArray, useEmulationThread: Boolean): Boolean {
         return runOnEmulationThread(useEmulationThread) {
             LibretroDroid.unserializeRTC(data)
         }
     }
 
-    fun reset(useEmulationThread: Boolean = true) = runOnActiveGLThread(useEmulationThread, 5000L, Unit) {
+    override fun reset(useEmulationThread: Boolean) = runOnActiveGLThread(useEmulationThread, 5000L, Unit) {
         LibretroDroid.reset()
     }
 
-    fun configureRewind(
+    override fun configureRewind(
         enabled: Boolean,
-        maxMemoryMB: Int = 64,
-        intervalFrames: Int = 1,
-        maxSingleStateMB: Int = 16,
-        useEmulationThread: Boolean = true,
+        maxMemoryMB: Int,
+        intervalFrames: Int,
+        maxSingleStateMB: Int,
+        useEmulationThread: Boolean,
     ) = runOnEmulationThread(useEmulationThread) {
         LibretroDroid.configureRewind(enabled, maxMemoryMB, intervalFrames, maxSingleStateMB)
     }
 
-    fun setRewinding(active: Boolean, speed: Int = 1) {
+    override fun setRewinding(active: Boolean, speed: Int) {
         LibretroDroid.setRewinding(active, speed)
     }
 
-    fun isRewinding(): Boolean = LibretroDroid.isRewinding()
+    override fun isRewinding(): Boolean = LibretroDroid.isRewinding()
 
-    fun canRewind(): Boolean = LibretroDroid.canRewind()
+    override fun canRewind(): Boolean = LibretroDroid.canRewind()
 
-    fun getRewindBufferUsage(): Float = LibretroDroid.getRewindBufferUsage()
+    override fun getRewindBufferUsage(): Float = LibretroDroid.getRewindBufferUsage()
 
-    fun clearRewindBuffer(useEmulationThread: Boolean = true) = runOnEmulationThread(useEmulationThread) {
+    override fun clearRewindBuffer(useEmulationThread: Boolean) = runOnEmulationThread(useEmulationThread) {
         LibretroDroid.clearRewindBuffer()
     }
 
-    fun getGLRetroEvents(): Flow<GLRetroEvents> {
+    override fun getGLRetroEvents(): Flow<GLRetroEvents> {
         return retroGLEventsSubject
     }
 
-    fun getGLRetroErrors(): Flow<Int> {
+    override fun getGLRetroErrors(): Flow<Int> {
         return retroGLIssuesErrors
     }
 
-    fun getRumbleEvents(): Flow<RumbleEvent> {
+    override fun getRumbleEvents(): Flow<RumbleEvent> {
         return rumbleEventsSubject
     }
 
-    fun getGameAspectRatio(): StateFlow<Float?> {
+    override fun getGameAspectRatio(): StateFlow<Float?> {
         return gameAspectRatioFlow.asStateFlow()
     }
 
-    fun getRenderedViewport(useEmulationThread: Boolean = true): RectF {
+    override fun getRenderedViewport(useEmulationThread: Boolean): RectF {
         val bounds = runOnEmulationThread(useEmulationThread) {
             LibretroDroid.getRenderedViewport()
         }
@@ -531,33 +539,33 @@ class GLRetroView(
         }
     }
 
-    fun getControllers(): Array<Array<Controller>> {
+    override fun getControllers(): Array<Array<Controller>> {
         return LibretroDroid.getControllers()
     }
 
-    fun setControllerType(port: Int, type: Int) {
+    override fun setControllerType(port: Int, type: Int) {
         LibretroDroid.setControllerType(port, type)
     }
 
-    fun getVariables(): Array<Variable> {
+    override fun getVariables(): Array<Variable> {
         return LibretroDroid.getVariables()
     }
 
-    fun updateVariables(vararg variables: Variable) {
+    override fun updateVariables(vararg variables: Variable) {
         variables.forEach {
             LibretroDroid.updateVariable(it)
         }
     }
 
-    fun getAvailableDisks(useEmulationThread: Boolean = true): Int {
+    override fun getAvailableDisks(useEmulationThread: Boolean): Int {
         return runOnEmulationThread(useEmulationThread) { LibretroDroid.availableDisks() }
     }
 
-    fun getCurrentDisk(useEmulationThread: Boolean = true): Int {
+    override fun getCurrentDisk(useEmulationThread: Boolean): Int {
         return runOnEmulationThread(useEmulationThread) { LibretroDroid.currentDisk() }
     }
 
-    fun changeDisk(index: Int, useEmulationThread: Boolean = true) {
+    override fun changeDisk(index: Int, useEmulationThread: Boolean) {
         runOnEmulationThread(useEmulationThread) { LibretroDroid.changeDisk(index) }
     }
 
