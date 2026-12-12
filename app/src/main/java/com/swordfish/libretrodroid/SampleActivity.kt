@@ -45,6 +45,8 @@ class SampleActivity : AppCompatActivity() {
     companion object {
         private val TAG_LOG = SampleActivity::class.java.simpleName
         private const val EXTRA_VULKAN_PROBE = "vulkan_probe"
+        private const val EXTRA_GRAPHICS_API = "graphics_api"
+        private const val GRAPHICS_API_VULKAN = "vulkan"
     }
 
     private lateinit var retroView: GLRetroView
@@ -55,6 +57,11 @@ class SampleActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.sample_activity)
+
+        if (intent.getStringExtra(EXTRA_GRAPHICS_API) == GRAPHICS_API_VULKAN) {
+            showVulkanClearScreen()
+            return
+        }
 
         /* Prepare config for GLRetroView */
         val data = GLRetroViewData(this).apply {
@@ -157,6 +164,19 @@ class SampleActivity : AppCompatActivity() {
         }
     }
 
+    private fun showVulkanClearScreen() {
+        Log.i(TAG_LOG, "Graphics API: Vulkan clear screen")
+        val vulkanView = VulkanRetroView(this)
+        lifecycle.addObserver(vulkanView)
+        findViewById<FrameLayout>(R.id.gamecontainer).addView(
+            vulkanView,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+    }
+
     private fun showVulkanProbeScreen() {
         val textView = TextView(this).apply {
             setTextColor(Color.WHITE)
@@ -229,7 +249,7 @@ class SampleActivity : AppCompatActivity() {
 
     /* Pipe motion events to the GLRetroView */
     override fun onGenericMotionEvent(event: MotionEvent?): Boolean {
-        if (event != null) {
+        if (event != null && ::retroView.isInitialized) {
             sendMotionEvent(
                 event,
                 GLRetroView.MOTION_SOURCE_DPAD,
@@ -261,12 +281,16 @@ class SampleActivity : AppCompatActivity() {
      * WARNING: This method can override volume key events.
      */
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
-        retroView.sendKeyEvent(event.action, keyCode)
+        if (::retroView.isInitialized) {
+            retroView.sendKeyEvent(event.action, keyCode)
+        }
         return super.onKeyDown(keyCode, event)
     }
 
     override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
-        retroView.sendKeyEvent(event.action, keyCode)
+        if (::retroView.isInitialized) {
+            retroView.sendKeyEvent(event.action, keyCode)
+        }
         return super.onKeyUp(keyCode, event)
     }
 

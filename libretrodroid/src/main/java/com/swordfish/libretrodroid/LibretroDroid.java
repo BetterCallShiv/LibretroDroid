@@ -17,6 +17,8 @@
 
 package com.swordfish.libretrodroid;
 
+import android.view.Surface;
+
 import java.util.List;
 
 public class LibretroDroid {
@@ -252,4 +254,10 @@ public class LibretroDroid {
     public static native VulkanSupportInfo queryVulkanSupport();
 
     public static native String coreIdentity();
+
+    public static native boolean vkAttachWindow(Surface surface);
+    public static native boolean vkWindowChanged(int width, int height);
+    public static native void vkDetachWindow();
+    public static native int vkRenderClearFrame();
+    public static native void vkReleaseContext();
 }
