@@ -138,9 +138,21 @@ add_library(libretrodroid SHARED
         retroachievements.cpp
         sevenzip.h
         sevenzip.cpp
+        vulkan/vkloader.h
+        vulkan/vkloader.cpp
+        vulkan/vkprobe.h
+        vulkan/vkprobe.cpp
+        vulkan/vkcontext.h
+        vulkan/vkcontext.cpp
+        vulkan/vkpresenter.h
+        vulkan/vkpresenter.cpp
+        vulkan/vkvideo.h
+        vulkan/vkvideo.cpp
         ${LIBRETRO_COMMON}
         ${RCHEEVOS_SRC}
 )
+
+target_compile_definitions(libretrodroid PRIVATE VK_NO_PROTOTYPES VK_USE_PLATFORM_ANDROID_KHR)
 
 # Support 16k pages for Android 15
 target_link_options(libretrodroid PRIVATE "-Wl,-z,max-page-size=16384")

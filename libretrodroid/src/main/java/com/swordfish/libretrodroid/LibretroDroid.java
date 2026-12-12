@@ -100,6 +100,9 @@ public class LibretroDroid {
     public static final int ERROR_GL_NOT_COMPATIBLE = 2;
     public static final int ERROR_SERIALIZATION = 3;
     public static final int ERROR_CHEAT = 4;
+    public static final int ERROR_VULKAN_INIT = 5;
+    public static final int ERROR_GRAPHICS_API_MISMATCH = 6;
+    public static final int ERROR_VULKAN_DEVICE_LOST = 7;
     public static final int ERROR_GENERIC = -1;
 
     public static native void setDeviceGLESVersion(int majorVersion, int minorVersion);
