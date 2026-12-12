@@ -37,6 +37,7 @@
 #include "vfs/vfs.h"
 #include "microphone/microphoneinterface.h"
 #include "vulkan/vkloader.h"
+#include "vulkan/vkprobe.h"
 #include <libretro_vulkan.h>
 
 void Environment::initialize(
@@ -60,7 +61,18 @@ void Environment::setGraphicsApi(GraphicsApi api) {
     apiMismatch = false;
     requestedVulkan = false;
     negotiationInterface = nullptr;
+    negotiationMaxVersion = 0;
     vulkanEnvTrace.clear();
+    if (api == GraphicsApi::VULKAN) {
+        libretrodroid::VulkanProbeDebugHooks hooks = libretrodroid::VkProbe::debugHooks();
+        if (hooks.noNegotiation) {
+            negotiationMaxVersion = 0;
+        } else if (hooks.negotiationV1) {
+            negotiationMaxVersion = 1;
+        } else {
+            negotiationMaxVersion = RETRO_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE_VULKAN_VERSION;
+        }
+    }
 }
 
 HwContextType Environment::getHwContextType() const {
@@ -138,7 +150,12 @@ bool Environment::environment_handle_vulkan_negotiation_support(struct retro_hw_
         return false;
     }
     if (iface->interface_type == RETRO_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE_VULKAN) {
-        iface->interface_version = RETRO_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE_VULKAN_VERSION;
+        if (negotiationMaxVersion == 0) {
+            iface->interface_version = 0;
+            traceVulkanEnv("GET_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE_SUPPORT VULKAN -> false (debug hook nonego)");
+            return false;
+        }
+        iface->interface_version = negotiationMaxVersion;
     } else {
         iface->interface_version = 0;
     }
@@ -159,6 +176,13 @@ bool Environment::environment_handle_set_vulkan_negotiation(const struct retro_h
         traceVulkanEnv(
             "SET_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE type=%d version=%u -> false",
             iface->interface_type,
+            iface->interface_version
+        );
+        return false;
+    }
+    if (negotiationMaxVersion == 0) {
+        traceVulkanEnv(
+            "SET_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE VULKAN version=%u -> false (debug hook nonego)",
             iface->interface_version
         );
         return false;
@@ -195,6 +219,7 @@ void Environment::deinitialize() {
     apiMismatch = false;
     requestedVulkan = false;
     negotiationInterface = nullptr;
+    negotiationMaxVersion = 0;
     vulkanEnvTrace.clear();
     screenRotation = 0;
     screenRotationUpdated = false;

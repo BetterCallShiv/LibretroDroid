@@ -674,18 +674,27 @@ VulkanProbeDebugHooks VkProbe::debugHooks() {
             hooks.forceLoader10 = true;
         } else if (token == "loadfail") {
             hooks.forceLoadFail = true;
+        } else if (token == "nocoredevice") {
+            hooks.ignoreCoreDevice = true;
+        } else if (token == "negv1") {
+            hooks.negotiationV1 = true;
+        } else if (token == "nonego") {
+            hooks.noNegotiation = true;
         } else if (!token.empty()) {
             VKLOGW("vkprobe: unknown debug hook %s", token.c_str());
         }
     }
     VKLOGW(
-        "vkprobe: debug hooks %s: nodlopen=%s cpu=%s no8bit=%s loader10=%s loadfail=%s",
+        "vkprobe: debug hooks %s: nodlopen=%s cpu=%s no8bit=%s loader10=%s loadfail=%s nocoredevice=%s negv1=%s nonego=%s",
         value,
         yesNo(hooks.failDlopen),
         yesNo(hooks.forceCpuDevice),
         yesNo(hooks.hide8BitStorage),
         yesNo(hooks.forceLoader10),
-        yesNo(hooks.forceLoadFail)
+        yesNo(hooks.forceLoadFail),
+        yesNo(hooks.ignoreCoreDevice),
+        yesNo(hooks.negotiationV1),
+        yesNo(hooks.noNegotiation)
     );
 #endif
     return hooks;

@@ -439,6 +439,7 @@ void LibretroDroid::create(
     sramRestored = false;
     vulkanLoadError = 0;
     vulkanCoreCalls = VulkanCoreCallCounts {};
+    vulkanTeardownHook = nullptr;
 
     Environment::getInstance().initialize(systemDir, savesDir, &callback_get_current_framebuffer);
     Environment::getInstance().setGraphicsApi(graphicsApi);
@@ -1241,6 +1242,11 @@ int LibretroDroid::takeVulkanLoadError() {
     return error;
 }
 
+void LibretroDroid::setVulkanTeardownHook(std::function<void()> hook) {
+    std::lock_guard<std::mutex> lock(coreLock);
+    vulkanTeardownHook = std::move(hook);
+}
+
 void LibretroDroid::vkRestoreSaveMemory(std::vector<int8_t>* sram, std::vector<int8_t>* rtc) {
     if (graphicsApi != GraphicsApi::VULKAN || !gameLoaded) {
         VKLOGE("load: save memory restore skipped, no Vulkan game loaded");
@@ -1277,6 +1283,12 @@ void LibretroDroid::destroyVulkanCoreLocked() {
         core->retro_deinit();
         vulkanCoreCalls.deinit++;
         vkCoreInited = false;
+    }
+
+    if (vulkanTeardownHook) {
+        std::function<void()> hook = std::move(vulkanTeardownHook);
+        vulkanTeardownHook = nullptr;
+        hook();
     }
 
 #ifndef NDEBUG

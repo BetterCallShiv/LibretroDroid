@@ -24,6 +24,7 @@
 
 #include <atomic>
 #include <array>
+#include <functional>
 #include <string>
 #include <vector>
 #include <unordered_set>
@@ -112,6 +113,7 @@ public:
     void loadGameFromVirtualFiles(std::vector<VFSFile> virtualFiles);
     void vkRestoreSaveMemory(std::vector<int8_t>* sram, std::vector<int8_t>* rtc);
     int takeVulkanLoadError();
+    void setVulkanTeardownHook(std::function<void()> hook);
 
     void onKeyEvent(unsigned int port, int action, int keyCode);
     void onMotionEvent(unsigned int port, unsigned int source, float xAxis, float yAxis);
@@ -221,6 +223,7 @@ private:
     bool sramRestored = false;
     int vulkanLoadError = 0;
     VulkanCoreCallCounts vulkanCoreCalls {};
+    std::function<void()> vulkanTeardownHook;
 
     ShaderManager::Config fragmentShaderConfig = ShaderManager::Config {
         ShaderManager::Type::SHADER_DEFAULT, { }

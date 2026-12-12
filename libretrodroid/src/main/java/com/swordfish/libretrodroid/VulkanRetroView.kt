@@ -332,8 +332,10 @@ class VulkanRetroView(
                         }
                         if (gameLoaded && !aborted) {
                             swapchainReady = false
-                            if (!LibretroDroid.vkAttachWindow(event.surface)) {
-                                Log.e(TAG_LOG, "vkAttachWindow failed")
+                            when (LibretroDroid.vkAttachWindow(event.surface)) {
+                                ATTACH_OK -> Unit
+                                ATTACH_CONTEXT_FAILED -> abort(LibretroDroid.ERROR_VULKAN_INIT)
+                                else -> Log.e(TAG_LOG, "vkAttachWindow failed")
                             }
                         }
                     }
@@ -459,6 +461,8 @@ class VulkanRetroView(
         private const val PREVIOUS_RELEASE_TIMEOUT_MS = 5000L
         private const val FRAME_PRESENTED = 0
         private const val FRAME_SKIPPED = 1
+        private const val ATTACH_OK = 0
+        private const val ATTACH_CONTEXT_FAILED = 2
         private const val TASK_PENDING = 0
         private const val TASK_RUNNING = 1
         private const val TASK_DONE = 2

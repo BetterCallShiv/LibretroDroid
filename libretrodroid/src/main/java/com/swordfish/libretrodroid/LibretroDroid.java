@@ -296,7 +296,7 @@ public class LibretroDroid {
     public static native void vkLoadGameFromBytes(byte[] gameFileBytes, byte[] sram, byte[] rtc);
     public static native void vkLoadGameFromVirtualFiles(List<DetachedVirtualFile> virtualFiles, byte[] sram, byte[] rtc);
 
-    public static native boolean vkAttachWindow(Surface surface);
+    public static native int vkAttachWindow(Surface surface);
     public static native boolean vkWindowChanged(int width, int height);
     public static native void vkDetachWindow();
     public static native int vkRenderClearFrame();

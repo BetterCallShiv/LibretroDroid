@@ -50,6 +50,7 @@ class SampleActivity : AppCompatActivity() {
         private const val GRAPHICS_API_VULKAN = "vulkan"
         private const val EXTRA_CORE = "core"
         private const val EXTRA_GAME = "game"
+        private const val EXTRA_VARIABLES = "variables"
         private const val DEFAULT_CORE = "libmgba_libretro_android.so"
         private const val DEFAULT_GAME = "/data/data/com.android.gl2jni/files/example.gba"
     }
@@ -179,8 +180,12 @@ class SampleActivity : AppCompatActivity() {
             savesDirectory = filesDir.absolutePath
             saveRAMState = readSideFile(gameFile, "srm")
             rtcState = readSideFile(gameFile, "rtc")
+            variables = parseVariables(intent.getStringExtra(EXTRA_VARIABLES))
         }
-        Log.i(TAG_LOG, "Graphics API: Vulkan, core $coreFile, game $gameFile")
+        Log.i(
+            TAG_LOG,
+            "Graphics API: Vulkan, core $coreFile, game $gameFile, variables ${data.variables.joinToString { "${it.key}=${it.value}" }}"
+        )
         val vulkanView = VulkanRetroView(this, data)
         lifecycle.addObserver(vulkanView)
         lifecycleScope.launch {
@@ -198,6 +203,15 @@ class SampleActivity : AppCompatActivity() {
                 FrameLayout.LayoutParams.MATCH_PARENT
             )
         )
+    }
+
+    private fun parseVariables(text: String?): Array<Variable> {
+        return text.orEmpty()
+            .split(';')
+            .map { it.trim() }
+            .filter { it.contains('=') }
+            .map { Variable(it.substringBefore('=').trim(), it.substringAfter('=').trim()) }
+            .toTypedArray()
     }
 
     private fun readSideFile(gameFile: String, extension: String): ByteArray? {

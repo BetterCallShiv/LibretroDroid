@@ -33,6 +33,9 @@ struct VulkanProbeDebugHooks {
     bool hide8BitStorage = false;
     bool forceLoader10 = false;
     bool forceLoadFail = false;
+    bool ignoreCoreDevice = false;
+    bool negotiationV1 = false;
+    bool noNegotiation = false;
 };
 
 class VkProbe {

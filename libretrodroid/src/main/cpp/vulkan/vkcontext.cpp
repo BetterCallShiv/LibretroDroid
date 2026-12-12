@@ -1,5 +1,7 @@
 #include "vkcontext.h"
+#include "vkprobe.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstring>
 #include <set>
@@ -84,6 +86,31 @@ std::set<std::string> extensionNames(const std::vector<VkExtensionProperties>& p
     return names;
 }
 
+class NameList {
+public:
+    void add(const char* name) {
+        if (name != nullptr && seen.insert(name).second) {
+            names.push_back(name);
+        }
+    }
+
+    bool contains(const char* name) const { return seen.count(name) > 0; }
+    uint32_t count() const { return static_cast<uint32_t>(names.size()); }
+    const char* const* data() const { return names.empty() ? nullptr : names.data(); }
+
+private:
+    std::set<std::string> seen;
+    std::vector<const char*> names;
+};
+
+const char* yesNo(bool value) {
+    return value ? "yes" : "no";
+}
+
+const char* handleText(const void* handle) {
+    return handle != nullptr ? "set" : "null";
+}
+
 }
 
 VulkanContext::~VulkanContext() {
@@ -91,18 +118,124 @@ VulkanContext::~VulkanContext() {
 }
 
 bool VulkanContext::createInstance() {
+    return createInstance(nullptr, 0);
+}
+
+bool VulkanContext::createInstance(
+    const struct retro_hw_render_context_negotiation_interface_vulkan* negotiationInterface,
+    unsigned maxNegotiationVersion
+) {
     if (instanceAlive) {
         return true;
     }
+
+    VulkanProbeDebugHooks hooks = VkProbe::debugHooks();
+    ignoreCoreDevice = hooks.ignoreCoreDevice;
+    forceCpuDevice = hooks.forceCpuDevice;
+
+    negotiation = nullptr;
+    negotiationVersion = 0;
+    if (negotiationInterface != nullptr &&
+        negotiationInterface->interface_type == RETRO_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE_VULKAN) {
+        negotiationVersion = std::min(negotiationInterface->interface_version, maxNegotiationVersion);
+        if (negotiationVersion > 0) {
+            negotiation = negotiationInterface;
+        }
+        VKLOGI(
+            "vkcontext: negotiation core version %u, frontend max %u -> using %u; get_application_info=%s create_device=%s destroy_device=%s create_instance=%s create_device2=%s",
+            negotiationInterface->interface_version,
+            maxNegotiationVersion,
+            negotiationVersion,
+            handleText(reinterpret_cast<const void*>(negotiationInterface->get_application_info)),
+            handleText(reinterpret_cast<const void*>(negotiationInterface->create_device)),
+            handleText(reinterpret_cast<const void*>(negotiationInterface->destroy_device)),
+            negotiationInterface->interface_version >= 2
+                ? handleText(reinterpret_cast<const void*>(negotiationInterface->create_instance))
+                : "n/a",
+            negotiationInterface->interface_version >= 2
+                ? handleText(reinterpret_cast<const void*>(negotiationInterface->create_device2))
+                : "n/a"
+        );
+    } else {
+        VKLOGI("vkcontext: no negotiation interface");
+    }
+    if (ignoreCoreDevice && negotiation != nullptr) {
+        VKLOGW("vkcontext: debug hook nocoredevice: core create_instance and create_device are ignored");
+    }
+
     if (!VkLoader::load()) {
         VKLOGE("vkcontext: loader not available");
         return false;
     }
-    const VkGlobalFns* global = VkLoader::globalFns();
-    if (global == nullptr) {
+    if (VkLoader::globalFns() == nullptr) {
         VKLOGE("vkcontext: global functions not available");
         return false;
     }
+
+    VkApplicationInfo applicationInfo = makeApplicationInfo();
+    if (!prepareInstanceRequest()) {
+        return false;
+    }
+
+    bool useCore = negotiation != nullptr && !ignoreCoreDevice && negotiationVersion >= 2 &&
+        negotiation->create_instance != nullptr;
+    VkInstance handle = useCore ? createInstanceFromCore(applicationInfo) : createInstanceDirect(applicationInfo);
+    if (handle == VK_NULL_HANDLE) {
+        return false;
+    }
+    if (!finishInstance(handle)) {
+        return false;
+    }
+    VKLOGI(
+        "vkcontext: instance %u.%u created (%s), VK_KHR_get_physical_device_properties2 %s",
+        VK_API_VERSION_MAJOR(instanceFns.apiVersion),
+        VK_API_VERSION_MINOR(instanceFns.apiVersion),
+        useCore ? "core create_instance" : "frontend",
+        wrapperGpdp2 ? "enabled" : "not enabled"
+    );
+    return true;
+}
+
+VkApplicationInfo VulkanContext::makeApplicationInfo() {
+    VkApplicationInfo info {};
+    info.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+    info.pApplicationName = "LibretroDroid";
+    info.applicationVersion = 1;
+    info.pEngineName = "LibretroDroid";
+    info.engineVersion = 1;
+
+    const VkApplicationInfo* coreInfo = nullptr;
+    if (negotiation != nullptr && negotiation->get_application_info != nullptr) {
+        coreInfo = negotiation->get_application_info();
+        if (coreInfo == nullptr) {
+            VKLOGW("vkcontext: get_application_info returned null, default used");
+        }
+    }
+    uint32_t requested = VK_API_VERSION_1_1;
+    if (coreInfo != nullptr) {
+        info = *coreInfo;
+        requested = coreInfo->apiVersion;
+    }
+    info.apiVersion = VkLoader::instanceApiVersion(requested, VkLoader::loaderVersion());
+    requestedApiVersion = info.apiVersion;
+    VKLOGI(
+        "vkcontext: application info %s: %s, apiVersion requested %u.%u.%u -> %u.%u (loader %u.%u)",
+        coreInfo != nullptr ? "from core" : "default",
+        info.pApplicationName != nullptr ? info.pApplicationName : "(none)",
+        VK_API_VERSION_MAJOR(requested),
+        VK_API_VERSION_MINOR(requested),
+        VK_API_VERSION_PATCH(requested),
+        VK_API_VERSION_MAJOR(info.apiVersion),
+        VK_API_VERSION_MINOR(info.apiVersion),
+        VK_API_VERSION_MAJOR(VkLoader::loaderVersion()),
+        VK_API_VERSION_MINOR(VkLoader::loaderVersion())
+    );
+    return info;
+}
+
+bool VulkanContext::prepareInstanceRequest() {
+    const VkGlobalFns* global = VkLoader::globalFns();
+    instanceRequest = InstanceRequest();
 
     std::vector<VkExtensionProperties> extensionProperties;
     VkResult result = enumerateAll<VkExtensionProperties>(
@@ -121,23 +254,14 @@ bool VulkanContext::createInstance() {
         VKLOGE("vkcontext: VK_KHR_surface or VK_KHR_android_surface not listed");
         return false;
     }
-
-    uint32_t apiVersion = VkLoader::instanceApiVersion(VK_API_VERSION_1_1, VkLoader::loaderVersion());
-    bool enableGpdp2 = apiVersion < VK_API_VERSION_1_1 &&
-        extensions.count(VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME) > 0;
-
-    std::vector<const char*> enabledExtensions = {
-        VK_KHR_SURFACE_EXTENSION_NAME,
-        VK_KHR_ANDROID_SURFACE_EXTENSION_NAME
-    };
-    if (enableGpdp2) {
-        enabledExtensions.push_back(VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME);
+    instanceRequest.extensions.emplace_back(VK_KHR_SURFACE_EXTENSION_NAME);
+    instanceRequest.extensions.emplace_back(VK_KHR_ANDROID_SURFACE_EXTENSION_NAME);
+    if (requestedApiVersion < VK_API_VERSION_1_1 &&
+        extensions.count(VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME) > 0) {
+        instanceRequest.extensions.emplace_back(VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME);
     }
 
-    std::vector<const char*> enabledLayers;
 #ifndef NDEBUG
-    bool enableDebugUtils = false;
-    VkDebugUtilsMessengerCreateInfoEXT debugCreateInfo = messengerCreateInfo();
     std::vector<VkLayerProperties> layerProperties;
     result = enumerateAll<VkLayerProperties>(
         [&](uint32_t* count, VkLayerProperties* data) {
@@ -150,11 +274,11 @@ bool VulkanContext::createInstance() {
     }
     for (const auto& layer : layerProperties) {
         if (strncmp(layer.layerName, VALIDATION_LAYER_NAME, VK_MAX_EXTENSION_NAME_SIZE) == 0) {
-            enabledLayers.push_back(VALIDATION_LAYER_NAME);
+            instanceRequest.layers.emplace_back(VALIDATION_LAYER_NAME);
             break;
         }
     }
-    if (!enabledLayers.empty()) {
+    if (!instanceRequest.layers.empty()) {
         bool listed = extensions.count(VK_EXT_DEBUG_UTILS_EXTENSION_NAME) > 0;
         if (!listed) {
             std::vector<VkExtensionProperties> layerExtensions;
@@ -170,67 +294,136 @@ bool VulkanContext::createInstance() {
             listed = extensionNames(layerExtensions).count(VK_EXT_DEBUG_UTILS_EXTENSION_NAME) > 0;
         }
         if (listed) {
-            enableDebugUtils = true;
-            enabledExtensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+            instanceRequest.debugUtils = true;
+            instanceRequest.extensions.emplace_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
         }
     }
     VKLOGI(
         "vkcontext: validation %s, VK_EXT_debug_utils %s",
-        enabledLayers.empty() ? "not present" : "enabled",
-        enableDebugUtils ? "enabled" : "not enabled"
+        instanceRequest.layers.empty() ? "not present" : "enabled",
+        instanceRequest.debugUtils ? "enabled" : "not enabled"
     );
 #endif
+    return true;
+}
 
-    VkApplicationInfo applicationInfo {};
-    applicationInfo.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
-    applicationInfo.pApplicationName = "LibretroDroid";
-    applicationInfo.applicationVersion = 1;
-    applicationInfo.pEngineName = "LibretroDroid";
-    applicationInfo.engineVersion = 1;
-    applicationInfo.apiVersion = apiVersion;
-
+VkInstance VulkanContext::createInstanceDirect(const VkApplicationInfo& applicationInfo) {
     VkInstanceCreateInfo createInfo {};
     createInfo.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
     createInfo.pApplicationInfo = &applicationInfo;
-    createInfo.enabledLayerCount = static_cast<uint32_t>(enabledLayers.size());
-    createInfo.ppEnabledLayerNames = enabledLayers.empty() ? nullptr : enabledLayers.data();
-    createInfo.enabledExtensionCount = static_cast<uint32_t>(enabledExtensions.size());
-    createInfo.ppEnabledExtensionNames = enabledExtensions.data();
+    return callCreateInstance(createInfo);
+}
+
+VkInstance VulkanContext::createInstanceFromCore(const VkApplicationInfo& applicationInfo) {
+    wrapperInstance = VK_NULL_HANDLE;
+    VkInstance handle = negotiation->create_instance(
+        VkLoader::globalFns()->vkGetInstanceProcAddr,
+        &applicationInfo,
+        &VulkanContext::createInstanceWrapper,
+        this
+    );
+    if (handle == VK_NULL_HANDLE) {
+        VKLOGE("vkcontext: core create_instance returned VK_NULL_HANDLE -> ERROR_VULKAN_INIT");
+        return VK_NULL_HANDLE;
+    }
+    if (handle != wrapperInstance) {
+        VKLOGE("vkcontext: core create_instance returned an instance not created through the wrapper -> ERROR_VULKAN_INIT");
+        destroyUnownedInstance(handle);
+        return VK_NULL_HANDLE;
+    }
+    return handle;
+}
+
+VkInstance VulkanContext::createInstanceWrapper(void* opaque, const VkInstanceCreateInfo* createInfo) {
+    auto* self = static_cast<VulkanContext*>(opaque);
+    if (self == nullptr || createInfo == nullptr) {
+        VKLOGE("vkcontext: create_instance wrapper called without context or create info");
+        return VK_NULL_HANDLE;
+    }
+    return self->callCreateInstance(*createInfo);
+}
+
+VkInstance VulkanContext::callCreateInstance(const VkInstanceCreateInfo& coreInfo) {
+    const VkGlobalFns* global = VkLoader::globalFns();
+
+    NameList extensions;
+    for (uint32_t i = 0; i < coreInfo.enabledExtensionCount; i++) {
+        extensions.add(coreInfo.ppEnabledExtensionNames[i]);
+    }
+    uint32_t coreExtensionCount = extensions.count();
+    for (const auto& name : instanceRequest.extensions) {
+        extensions.add(name.c_str());
+    }
+
+    NameList layers;
+    for (uint32_t i = 0; i < coreInfo.enabledLayerCount; i++) {
+        layers.add(coreInfo.ppEnabledLayerNames[i]);
+    }
+    for (const auto& name : instanceRequest.layers) {
+        layers.add(name.c_str());
+    }
+
+    VkApplicationInfo applicationInfo {};
+    applicationInfo.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+    uint32_t requested = VK_API_VERSION_1_0;
+    if (coreInfo.pApplicationInfo != nullptr) {
+        applicationInfo = *coreInfo.pApplicationInfo;
+        requested = coreInfo.pApplicationInfo->apiVersion;
+    }
+    applicationInfo.apiVersion = VkLoader::instanceApiVersion(requested, VkLoader::loaderVersion());
+
+    VkInstanceCreateInfo createInfo = coreInfo;
+    createInfo.pApplicationInfo = &applicationInfo;
+    createInfo.enabledExtensionCount = extensions.count();
+    createInfo.ppEnabledExtensionNames = extensions.data();
+    createInfo.enabledLayerCount = layers.count();
+    createInfo.ppEnabledLayerNames = layers.data();
 #ifndef NDEBUG
-    if (enableDebugUtils) {
+    VkDebugUtilsMessengerCreateInfoEXT debugCreateInfo = messengerCreateInfo();
+    if (extensions.contains(VK_EXT_DEBUG_UTILS_EXTENSION_NAME)) {
+        debugCreateInfo.pNext = coreInfo.pNext;
         createInfo.pNext = &debugCreateInfo;
     }
 #endif
 
     VkInstance handle = VK_NULL_HANDLE;
-    result = global->vkCreateInstance(&createInfo, nullptr, &handle);
+    VkResult result = global->vkCreateInstance(&createInfo, nullptr, &handle);
     if (result != VK_SUCCESS || handle == VK_NULL_HANDLE) {
         VKLOGE("vkcontext: vkCreateInstance failed: %d", result);
-        return false;
+        return VK_NULL_HANDLE;
     }
+    wrapperInstance = handle;
+    wrapperApiVersion = applicationInfo.apiVersion;
+    wrapperGpdp2 = extensions.contains(VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME);
+    wrapperDebugUtils = extensions.contains(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+    VKLOGI(
+        "vkcontext: vkCreateInstance apiVersion %u.%u, extensions %u (core %u), layers %u",
+        VK_API_VERSION_MAJOR(applicationInfo.apiVersion),
+        VK_API_VERSION_MINOR(applicationInfo.apiVersion),
+        extensions.count(),
+        coreExtensionCount,
+        layers.count()
+    );
+    return handle;
+}
 
+bool VulkanContext::finishInstance(VkInstance handle) {
     VkInstanceLoadInfo loadInfo;
     loadInfo.instance = handle;
-    loadInfo.apiVersion = apiVersion;
-    loadInfo.getPhysicalDeviceProperties2Khr = enableGpdp2;
+    loadInfo.apiVersion = wrapperApiVersion;
+    loadInfo.getPhysicalDeviceProperties2Khr = wrapperGpdp2;
     loadInfo.surfaceKhr = true;
     loadInfo.androidSurfaceKhr = true;
     if (!VkLoader::loadInstanceFns(loadInfo, instanceFns)) {
-        auto destroyInstanceFn = reinterpret_cast<PFN_vkDestroyInstance>(
-            global->vkGetInstanceProcAddr(handle, "vkDestroyInstance")
-        );
-        if (destroyInstanceFn != nullptr) {
-            destroyInstanceFn(handle, nullptr);
-        } else {
-            VKLOGE("vkcontext: vkDestroyInstance not available, instance leaked");
-        }
         instanceFns = VkInstanceFns();
+        destroyUnownedInstance(handle);
         return false;
     }
 
     instanceAlive = true;
 #ifndef NDEBUG
-    if (enableDebugUtils) {
+    if (wrapperDebugUtils) {
+        const VkGlobalFns* global = VkLoader::globalFns();
         auto createMessenger = reinterpret_cast<PFN_vkCreateDebugUtilsMessengerEXT>(
             global->vkGetInstanceProcAddr(handle, "vkCreateDebugUtilsMessengerEXT")
         );
@@ -240,7 +433,8 @@ bool VulkanContext::createInstance() {
         if (createMessenger == nullptr || destroyMessenger == nullptr) {
             VKLOGW("vkcontext: debug utils messenger functions not available");
         } else {
-            result = createMessenger(handle, &debugCreateInfo, nullptr, &debugMessenger);
+            VkDebugUtilsMessengerCreateInfoEXT debugCreateInfo = messengerCreateInfo();
+            VkResult result = createMessenger(handle, &debugCreateInfo, nullptr, &debugMessenger);
             if (result != VK_SUCCESS) {
                 VKLOGW("vkcontext: vkCreateDebugUtilsMessengerEXT failed: %d", result);
                 debugMessenger = VK_NULL_HANDLE;
@@ -251,13 +445,24 @@ bool VulkanContext::createInstance() {
         }
     }
 #endif
-    VKLOGI(
-        "vkcontext: instance %u.%u created (frontend), VK_KHR_get_physical_device_properties2 %s",
-        VK_API_VERSION_MAJOR(apiVersion),
-        VK_API_VERSION_MINOR(apiVersion),
-        enableGpdp2 ? "enabled" : "not enabled"
-    );
     return true;
+}
+
+void VulkanContext::destroyUnownedInstance(VkInstance handle) {
+    auto destroyInstanceFn = reinterpret_cast<PFN_vkDestroyInstance>(
+        VkLoader::globalFns()->vkGetInstanceProcAddr(handle, "vkDestroyInstance")
+    );
+    if (destroyInstanceFn != nullptr) {
+        destroyInstanceFn(handle, nullptr);
+    } else {
+        VKLOGE("vkcontext: vkDestroyInstance not available, instance leaked");
+    }
+}
+
+bool VulkanContext::isCpuDevice(VkPhysicalDevice physicalDevice) {
+    VkPhysicalDeviceProperties properties {};
+    instanceFns.vkGetPhysicalDeviceProperties(physicalDevice, &properties);
+    return forceCpuDevice || properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU;
 }
 
 bool VulkanContext::pickPhysicalDevice() {
@@ -271,6 +476,9 @@ bool VulkanContext::pickPhysicalDevice() {
     if (result != VK_SUCCESS) {
         VKLOGE("vkcontext: vkEnumeratePhysicalDevices failed: %d", result);
         return false;
+    }
+    if (forceCpuDevice) {
+        VKLOGW("vkcontext: debug hook cpu: every physical device is treated as CPU");
     }
     for (size_t i = 0; i < devices.size(); i++) {
         VkPhysicalDeviceProperties properties {};
@@ -286,7 +494,7 @@ bool VulkanContext::pickPhysicalDevice() {
             VK_API_VERSION_PATCH(properties.apiVersion),
             properties.driverVersion
         );
-        if (properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU) {
+        if (isCpuDevice(devices[i])) {
             continue;
         }
         if (gpu == VK_NULL_HANDLE) {
@@ -294,7 +502,48 @@ bool VulkanContext::pickPhysicalDevice() {
         }
     }
     if (gpu == VK_NULL_HANDLE) {
-        VKLOGE("vkcontext: no non-CPU physical device");
+        VKLOGE("vkcontext: no non-CPU physical device -> ERROR_VULKAN_INIT");
+        return false;
+    }
+    return true;
+}
+
+void VulkanContext::logQueueFamilies(VkPhysicalDevice physicalDevice, VkSurfaceKHR surface) {
+    uint32_t familyCount = 0;
+    instanceFns.vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice, &familyCount, nullptr);
+    std::vector<VkQueueFamilyProperties> families(familyCount);
+    instanceFns.vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice, &familyCount, families.data());
+    families.resize(familyCount);
+    for (uint32_t i = 0; i < familyCount; i++) {
+        VkBool32 presentSupport = VK_FALSE;
+        VkResult result = instanceFns.vkGetPhysicalDeviceSurfaceSupportKHR(physicalDevice, i, surface, &presentSupport);
+        if (result != VK_SUCCESS) {
+            VKLOGW("vkcontext: vkGetPhysicalDeviceSurfaceSupportKHR(%u) failed: %d", i, result);
+        }
+        VKLOGI(
+            "vkcontext: queue family %u: flags 0x%x count %u present %s",
+            i,
+            families[i].queueFlags,
+            families[i].queueCount,
+            result == VK_SUCCESS ? yesNo(presentSupport == VK_TRUE) : "unknown"
+        );
+    }
+}
+
+bool VulkanContext::deviceSupportsSwapchain(VkPhysicalDevice physicalDevice) {
+    std::vector<VkExtensionProperties> extensionProperties;
+    VkResult result = enumerateAll<VkExtensionProperties>(
+        [&](uint32_t* count, VkExtensionProperties* data) {
+            return instanceFns.vkEnumerateDeviceExtensionProperties(physicalDevice, nullptr, count, data);
+        },
+        extensionProperties
+    );
+    if (result != VK_SUCCESS) {
+        VKLOGE("vkcontext: vkEnumerateDeviceExtensionProperties failed: %d", result);
+        return false;
+    }
+    if (extensionNames(extensionProperties).count(VK_KHR_SWAPCHAIN_EXTENSION_NAME) == 0) {
+        VKLOGE("vkcontext: VK_KHR_swapchain not listed");
         return false;
     }
     return true;
@@ -312,23 +561,20 @@ bool VulkanContext::createDevice(VkSurfaceKHR surface) {
     if (!pickPhysicalDevice()) {
         return false;
     }
-
-    std::vector<VkExtensionProperties> extensionProperties;
-    VkResult result = enumerateAll<VkExtensionProperties>(
-        [&](uint32_t* count, VkExtensionProperties* data) {
-            return instanceFns.vkEnumerateDeviceExtensionProperties(gpu, nullptr, count, data);
-        },
-        extensionProperties
-    );
-    if (result != VK_SUCCESS) {
-        VKLOGE("vkcontext: vkEnumerateDeviceExtensionProperties failed: %d", result);
-        return false;
-    }
-    if (extensionNames(extensionProperties).count(VK_KHR_SWAPCHAIN_EXTENSION_NAME) == 0) {
-        VKLOGE("vkcontext: VK_KHR_swapchain not listed");
+    logQueueFamilies(gpu, surface);
+    if (!deviceSupportsSwapchain(gpu)) {
         return false;
     }
 
+    bool coreCanCreate = negotiation != nullptr &&
+        ((negotiationVersion >= 2 && negotiation->create_device2 != nullptr) || negotiation->create_device != nullptr);
+    if (coreCanCreate && !ignoreCoreDevice) {
+        return createDeviceFromCore(surface);
+    }
+    return createDeviceDirect(surface);
+}
+
+bool VulkanContext::createDeviceDirect(VkSurfaceKHR surface) {
     uint32_t familyCount = 0;
     instanceFns.vkGetPhysicalDeviceQueueFamilyProperties(gpu, &familyCount, nullptr);
     std::vector<VkQueueFamilyProperties> families(familyCount);
@@ -337,21 +583,14 @@ bool VulkanContext::createDevice(VkSurfaceKHR surface) {
 
     const VkQueueFlags required = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
     bool found = false;
-    for (uint32_t i = 0; i < familyCount; i++) {
+    for (uint32_t i = 0; i < familyCount && !found; i++) {
         VkBool32 presentSupport = VK_FALSE;
-        result = instanceFns.vkGetPhysicalDeviceSurfaceSupportKHR(gpu, i, surface, &presentSupport);
+        VkResult result = instanceFns.vkGetPhysicalDeviceSurfaceSupportKHR(gpu, i, surface, &presentSupport);
         if (result != VK_SUCCESS) {
             VKLOGE("vkcontext: vkGetPhysicalDeviceSurfaceSupportKHR(%u) failed: %d", i, result);
             return false;
         }
-        VKLOGI(
-            "vkcontext: queue family %u: flags 0x%x count %u present %s",
-            i,
-            families[i].queueFlags,
-            families[i].queueCount,
-            presentSupport ? "yes" : "no"
-        );
-        if (!found && (families[i].queueFlags & required) == required && families[i].queueCount > 0 && presentSupport) {
+        if ((families[i].queueFlags & required) == required && families[i].queueCount > 0 && presentSupport) {
             queueFamily = i;
             found = true;
         }
@@ -378,13 +617,13 @@ bool VulkanContext::createDevice(VkSurfaceKHR surface) {
     createInfo.ppEnabledExtensionNames = deviceExtensions;
 
     VkDevice handle = VK_NULL_HANDLE;
-    result = instanceFns.vkCreateDevice(gpu, &createInfo, nullptr, &handle);
+    VkResult result = instanceFns.vkCreateDevice(gpu, &createInfo, nullptr, &handle);
     if (result != VK_SUCCESS || handle == VK_NULL_HANDLE) {
         VKLOGE("vkcontext: vkCreateDevice failed: %d", result);
         return false;
     }
 
-    if (!VkLoader::loadDeviceFns(instanceFns, handle, true, deviceFns)) {
+    if (!finishDevice(handle)) {
         auto destroyDeviceFn = reinterpret_cast<PFN_vkDestroyDevice>(
             instanceFns.vkGetDeviceProcAddr(handle, "vkDestroyDevice")
         );
@@ -393,7 +632,6 @@ bool VulkanContext::createDevice(VkSurfaceKHR surface) {
         } else {
             VKLOGE("vkcontext: vkDestroyDevice not available, device leaked");
         }
-        deviceFns = VkDeviceFns();
         return false;
     }
 
@@ -408,6 +646,259 @@ bool VulkanContext::createDevice(VkSurfaceKHR surface) {
     deviceAlive = true;
     VKLOGI("vkcontext: device created (frontend), queue family %u, VK_KHR_swapchain enabled", queueFamily);
     return true;
+}
+
+bool VulkanContext::createDeviceFromCore(VkSurfaceKHR surface) {
+    bool useDevice2 = negotiationVersion >= 2 && negotiation->create_device2 != nullptr;
+    struct retro_vulkan_context coreContext {};
+    bool corePickedGpu = false;
+    bool created = callCoreCreateDevice(gpu, surface, coreContext);
+    if (!created && useDevice2) {
+        VKLOGW("vkcontext: core create_device2 failed with the frontend gpu, retrying with VK_NULL_HANDLE");
+        coreContext = {};
+        corePickedGpu = true;
+        created = callCoreCreateDevice(VK_NULL_HANDLE, surface, coreContext);
+    }
+    if (!created) {
+        VKLOGE(
+            "vkcontext: core %s failed, no default device fallback (D6a) -> ERROR_VULKAN_INIT",
+            useDevice2 ? "create_device2" : "create_device"
+        );
+        return false;
+    }
+    deviceCreatedByCore = true;
+    if (!adoptCoreDevice(coreContext, corePickedGpu, surface)) {
+        releaseFailedCoreDevice(coreContext.device);
+        return false;
+    }
+    VKLOGI(
+        "vkcontext: device created (core %s%s), queue family %u, presentation family %u",
+        useDevice2 ? "create_device2" : "create_device",
+        corePickedGpu ? ", core picked the gpu" : "",
+        queueFamily,
+        coreContext.presentation_queue_family_index
+    );
+    return true;
+}
+
+bool VulkanContext::callCoreCreateDevice(VkPhysicalDevice requestedGpu, VkSurfaceKHR surface, struct retro_vulkan_context& out) {
+    wrapperDevice = VK_NULL_HANDLE;
+    wrapperDeviceResult = VK_SUCCESS;
+    PFN_vkGetInstanceProcAddr getInstanceProcAddr = VkLoader::globalFns()->vkGetInstanceProcAddr;
+    bool created;
+    if (negotiationVersion >= 2 && negotiation->create_device2 != nullptr) {
+        created = negotiation->create_device2(
+            &out,
+            instanceFns.instance,
+            requestedGpu,
+            surface,
+            getInstanceProcAddr,
+            &VulkanContext::createDeviceWrapper,
+            this
+        );
+        VKLOGI(
+            "vkcontext: core create_device2(gpu %s) -> %s, wrapper %s (result %d)",
+            requestedGpu != VK_NULL_HANDLE ? "frontend" : "VK_NULL_HANDLE",
+            created ? "true" : "false",
+            wrapperDevice != VK_NULL_HANDLE ? "used" : "not used",
+            wrapperDeviceResult
+        );
+    } else {
+        const char* requiredExtensions[] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME };
+        VkPhysicalDeviceFeatures requiredFeatures {};
+        created = negotiation->create_device(
+            &out,
+            instanceFns.instance,
+            requestedGpu,
+            surface,
+            getInstanceProcAddr,
+            requiredExtensions,
+            1,
+            nullptr,
+            0,
+            &requiredFeatures
+        );
+        VKLOGI("vkcontext: core create_device(VK_KHR_swapchain) -> %s", created ? "true" : "false");
+    }
+    return created;
+}
+
+VkDevice VulkanContext::createDeviceWrapper(VkPhysicalDevice physicalDevice, void* opaque, const VkDeviceCreateInfo* createInfo) {
+    auto* self = static_cast<VulkanContext*>(opaque);
+    if (self == nullptr || createInfo == nullptr || physicalDevice == VK_NULL_HANDLE) {
+        VKLOGE("vkcontext: create_device wrapper called without context, create info or gpu");
+        return VK_NULL_HANDLE;
+    }
+    NameList extensions;
+    for (uint32_t i = 0; i < createInfo->enabledExtensionCount; i++) {
+        extensions.add(createInfo->ppEnabledExtensionNames[i]);
+    }
+    uint32_t coreExtensionCount = extensions.count();
+    extensions.add(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+
+    VkDeviceCreateInfo info = *createInfo;
+    info.enabledExtensionCount = extensions.count();
+    info.ppEnabledExtensionNames = extensions.data();
+
+    VkDevice handle = VK_NULL_HANDLE;
+    VkResult result = self->instanceFns.vkCreateDevice(physicalDevice, &info, nullptr, &handle);
+    self->wrapperDeviceResult = result;
+    if (result != VK_SUCCESS || handle == VK_NULL_HANDLE) {
+        VKLOGE("vkcontext: create_device wrapper: vkCreateDevice failed: %d", result);
+        return VK_NULL_HANDLE;
+    }
+    self->wrapperDevice = handle;
+    VKLOGI(
+        "vkcontext: create_device wrapper: device created, extensions %u (core %u), queue create infos %u, pNext %s",
+        extensions.count(),
+        coreExtensionCount,
+        info.queueCreateInfoCount,
+        handleText(info.pNext)
+    );
+    return handle;
+}
+
+bool VulkanContext::adoptCoreDevice(const struct retro_vulkan_context& coreContext, bool corePickedGpu, VkSurfaceKHR surface) {
+    if (coreContext.gpu == VK_NULL_HANDLE || coreContext.device == VK_NULL_HANDLE || coreContext.queue == VK_NULL_HANDLE) {
+        VKLOGE(
+            "vkcontext: core context incomplete (gpu %s, device %s, queue %s) -> ERROR_VULKAN_INIT",
+            handleText(coreContext.gpu),
+            handleText(coreContext.device),
+            handleText(coreContext.queue)
+        );
+        return false;
+    }
+    if (!corePickedGpu && coreContext.gpu != gpu) {
+        VKLOGE("vkcontext: core returned a different gpu than the one given -> ERROR_VULKAN_INIT");
+        return false;
+    }
+    bool useDevice2 = negotiationVersion >= 2 && negotiation->create_device2 != nullptr;
+    if (useDevice2 && coreContext.device != wrapperDevice) {
+        VKLOGE("vkcontext: core create_device2 returned a device not created through the wrapper -> ERROR_VULKAN_INIT");
+        return false;
+    }
+    if (corePickedGpu) {
+        if (isCpuDevice(coreContext.gpu)) {
+            VKLOGE("vkcontext: core picked a CPU physical device -> ERROR_VULKAN_INIT");
+            return false;
+        }
+        logQueueFamilies(coreContext.gpu, surface);
+    }
+
+    uint32_t familyCount = 0;
+    instanceFns.vkGetPhysicalDeviceQueueFamilyProperties(coreContext.gpu, &familyCount, nullptr);
+    std::vector<VkQueueFamilyProperties> families(familyCount);
+    instanceFns.vkGetPhysicalDeviceQueueFamilyProperties(coreContext.gpu, &familyCount, families.data());
+    families.resize(familyCount);
+    const VkQueueFlags required = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
+    if (coreContext.queue_family_index >= familyCount ||
+        (families[coreContext.queue_family_index].queueFlags & required) != required) {
+        VKLOGE("vkcontext: core queue family %u lacks graphics or compute -> ERROR_VULKAN_INIT", coreContext.queue_family_index);
+        return false;
+    }
+    if (coreContext.presentation_queue_family_index >= familyCount) {
+        VKLOGE("vkcontext: core presentation family %u out of range -> ERROR_VULKAN_INIT", coreContext.presentation_queue_family_index);
+        return false;
+    }
+    VkBool32 presentSupport = VK_FALSE;
+    VkResult result = instanceFns.vkGetPhysicalDeviceSurfaceSupportKHR(
+        coreContext.gpu,
+        coreContext.presentation_queue_family_index,
+        surface,
+        &presentSupport
+    );
+    if (result != VK_SUCCESS || presentSupport != VK_TRUE) {
+        VKLOGE(
+            "vkcontext: core presentation family %u cannot present (result %d) -> ERROR_VULKAN_INIT",
+            coreContext.presentation_queue_family_index,
+            result
+        );
+        return false;
+    }
+    if (coreContext.presentation_queue != coreContext.queue) {
+        VKLOGE("vkcontext: core gave a separate presentation queue, not supported yet -> ERROR_VULKAN_INIT");
+        return false;
+    }
+
+    gpu = coreContext.gpu;
+    if (!finishDevice(coreContext.device)) {
+        return false;
+    }
+    queueFamily = coreContext.queue_family_index;
+    graphicsQueue = coreContext.queue;
+    deviceAlive = true;
+    return true;
+}
+
+bool VulkanContext::finishDevice(VkDevice handle) {
+    if (!VkLoader::loadDeviceFns(instanceFns, handle, true, deviceFns)) {
+        deviceFns = VkDeviceFns();
+        return false;
+    }
+    VkPhysicalDeviceProperties properties {};
+    instanceFns.vkGetPhysicalDeviceProperties(gpu, &properties);
+    uint32_t effective = VkLoader::effectiveApiVersion(instanceFns.apiVersion, properties.apiVersion);
+    VKLOGI(
+        "vkcontext: device api %u.%u.%u, instance %u.%u, effective %u.%u",
+        VK_API_VERSION_MAJOR(properties.apiVersion),
+        VK_API_VERSION_MINOR(properties.apiVersion),
+        VK_API_VERSION_PATCH(properties.apiVersion),
+        VK_API_VERSION_MAJOR(instanceFns.apiVersion),
+        VK_API_VERSION_MINOR(instanceFns.apiVersion),
+        VK_API_VERSION_MAJOR(effective),
+        VK_API_VERSION_MINOR(effective)
+    );
+    return true;
+}
+
+void VulkanContext::releaseFailedCoreDevice(VkDevice handle) {
+    if (handle != VK_NULL_HANDLE) {
+        auto waitIdle = reinterpret_cast<PFN_vkDeviceWaitIdle>(
+            instanceFns.vkGetDeviceProcAddr(handle, "vkDeviceWaitIdle")
+        );
+        if (waitIdle != nullptr) {
+            VkResult result = waitIdle(handle);
+            if (result != VK_SUCCESS) {
+                VKLOGE("vkcontext: vkDeviceWaitIdle failed: %d", result);
+            }
+        }
+    }
+    if (deviceCreatedByCore && negotiation != nullptr && negotiation->destroy_device != nullptr) {
+        negotiation->destroy_device();
+        VKLOGI("vkcontext: core destroy_device called (failed context)");
+    }
+    deviceCreatedByCore = false;
+    if (handle != VK_NULL_HANDLE) {
+        auto destroyDeviceFn = reinterpret_cast<PFN_vkDestroyDevice>(
+            instanceFns.vkGetDeviceProcAddr(handle, "vkDestroyDevice")
+        );
+        if (destroyDeviceFn != nullptr) {
+            destroyDeviceFn(handle, nullptr);
+            VKLOGI("vkcontext: core-created device destroyed (failed context)");
+        } else {
+            VKLOGE("vkcontext: vkDestroyDevice not available, device leaked");
+        }
+    }
+    deviceFns = VkDeviceFns();
+    graphicsQueue = VK_NULL_HANDLE;
+}
+
+void VulkanContext::destroyCoreDeviceResources() {
+    if (!deviceCreatedByCore) {
+        return;
+    }
+    if (deviceAlive) {
+        std::lock_guard<std::mutex> lock(queueLock);
+        VkResult result = deviceFns.vkDeviceWaitIdle(deviceFns.device);
+        if (result != VK_SUCCESS) {
+            VKLOGE("vkcontext: vkDeviceWaitIdle failed: %d", result);
+        }
+    }
+    if (negotiation != nullptr && negotiation->destroy_device != nullptr) {
+        negotiation->destroy_device();
+        VKLOGI("vkcontext: core destroy_device called");
+    }
+    deviceCreatedByCore = false;
 }
 
 void VulkanContext::destroyDevice() {
@@ -443,6 +934,9 @@ void VulkanContext::destroyInstance() {
     instanceFns = VkInstanceFns();
     gpu = VK_NULL_HANDLE;
     instanceAlive = false;
+    negotiation = nullptr;
+    negotiationVersion = 0;
+    wrapperInstance = VK_NULL_HANDLE;
     VKLOGI("vkcontext: instance destroyed");
 #ifndef NDEBUG
     VKLOGI(
@@ -454,6 +948,7 @@ void VulkanContext::destroyInstance() {
 }
 
 void VulkanContext::destroy() {
+    destroyCoreDeviceResources();
     destroyDevice();
     destroyInstance();
 }

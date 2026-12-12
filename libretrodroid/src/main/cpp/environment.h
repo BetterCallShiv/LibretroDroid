@@ -88,6 +88,7 @@ public:
     const struct retro_hw_render_context_negotiation_interface* getNegotiationInterface() const {
         return negotiationInterface;
     }
+    unsigned getNegotiationMaxVersion() const { return negotiationMaxVersion; }
 
     void deinitialize();
 
@@ -182,6 +183,7 @@ private:
     bool apiMismatch = false;
     bool requestedVulkan = false;
     const struct retro_hw_render_context_negotiation_interface* negotiationInterface = nullptr;
+    unsigned negotiationMaxVersion = 0;
     std::unordered_set<std::string> vulkanEnvTrace;
 
     float screenRotation = 0;
