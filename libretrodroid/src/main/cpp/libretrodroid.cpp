@@ -47,6 +47,7 @@
 #include "utils/rect.h"
 #include "errorcodes.h"
 #include "vfs/vfs.h"
+#include "vulkan/vkprobe.h"
 
 namespace libretrodroid {
 
@@ -1102,6 +1103,51 @@ void LibretroDroid::afterGameLoad() {
     defaultAspectRatio = findDefaultAspectRatio(system_av_info);
     gameLoaded = true;
     RetroAchievementsManager::getInstance().onGameLoadedInCore();
+
+    struct retro_system_info identityInfo {};
+    core->retro_get_system_info(&identityInfo);
+    std::string identityName = identityInfo.library_name != nullptr ? identityInfo.library_name : "";
+    std::string identityVersion = identityInfo.library_version != nullptr ? identityInfo.library_version : "";
+    std::string identityPath = CoreIdentity::loadedLibraryPath(
+        reinterpret_cast<const void*>(core->retro_get_system_info),
+        ""
+    );
+    {
+        std::lock_guard<std::mutex> lock(identityMutex);
+        coreLibraryName = identityName;
+        coreLibraryVersion = identityVersion;
+        coreLibraryPath = identityPath;
+        coreFileIdentity.clear();
+    }
+    CoreIdentity::logNameVersion(identityName, identityVersion);
+    if (CoreIdentity::fileIdentityEnabled()) {
+        CoreIdentity::logFileIdentityAsync(identityPath);
+    }
+}
+
+std::string LibretroDroid::coreIdentity() {
+    std::string name;
+    std::string version;
+    std::string path;
+    std::string fileIdentity;
+    {
+        std::lock_guard<std::mutex> lock(identityMutex);
+        if (coreLibraryName.empty() && coreLibraryPath.empty()) {
+            return "";
+        }
+        name = coreLibraryName;
+        version = coreLibraryVersion;
+        path = coreLibraryPath;
+        fileIdentity = coreFileIdentity;
+    }
+    if (fileIdentity.empty()) {
+        fileIdentity = CoreIdentity::describeFile(path);
+        std::lock_guard<std::mutex> lock(identityMutex);
+        if (coreLibraryPath == path) {
+            coreFileIdentity = fileIdentity;
+        }
+    }
+    return name + " " + version + " | " + fileIdentity;
 }
 
 float LibretroDroid::findDefaultAspectRatio(const retro_system_av_info& system_av_info) {

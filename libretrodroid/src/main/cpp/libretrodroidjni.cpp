@@ -45,6 +45,7 @@
 #include "retroachievements.h"
 #include "sevenzip.h"
 #include "utils/jnistring.h"
+#include "vulkan/vkprobe.h"
 
 namespace libretrodroid {
 
@@ -1166,6 +1167,94 @@ JNIEXPORT jobjectArray JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_ex
     }
     env->DeleteLocalRef(stringClass);
     return result;
+}
+
+JNIEXPORT jobject JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_queryVulkanSupport(
+    JNIEnv* env,
+    jclass obj
+) {
+    try {
+        VulkanSupportInfo info = VkProbe::query();
+
+        jclass infoClass = env->FindClass("com/swordfish/libretrodroid/VulkanSupportInfo");
+        if (infoClass == nullptr) {
+            env->ExceptionClear();
+            LOGE("queryVulkanSupport: VulkanSupportInfo class not found");
+            return nullptr;
+        }
+        jmethodID ctor = env->GetMethodID(
+            infoClass,
+            "<init>",
+            "(ZLjava/lang/String;IIIIJIIILjava/lang/String;ZZZZZZLjava/lang/String;)V"
+        );
+        if (ctor == nullptr) {
+            env->ExceptionClear();
+            env->DeleteLocalRef(infoClass);
+            LOGE("queryVulkanSupport: VulkanSupportInfo constructor not found");
+            return nullptr;
+        }
+
+        jstring failureReason = newJniStringUtf8(env, info.failureReason);
+        jstring deviceName = newJniStringUtf8(env, info.deviceName);
+        jstring flagSources = newJniStringUtf8(env, info.flagSources);
+        jobject result = nullptr;
+        if (failureReason != nullptr && deviceName != nullptr && flagSources != nullptr) {
+            result = env->NewObject(
+                infoClass,
+                ctor,
+                (jboolean) info.available,
+                failureReason,
+                (jint) info.loaderVersion,
+                (jint) info.instanceVersion,
+                (jint) info.deviceApiVersion,
+                (jint) info.effectiveApiVersion,
+                (jlong) info.driverVersion,
+                (jint) info.vendorId,
+                (jint) info.deviceId,
+                (jint) info.deviceType,
+                deviceName,
+                (jboolean) info.swapchain,
+                (jboolean) info.storage16,
+                (jboolean) info.storage8,
+                (jboolean) info.float16Int8,
+                (jboolean) info.timelineSemaphore,
+                (jboolean) info.externalMemoryHost,
+                flagSources
+            );
+        }
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            result = nullptr;
+        }
+        if (failureReason != nullptr) env->DeleteLocalRef(failureReason);
+        if (deviceName != nullptr) env->DeleteLocalRef(deviceName);
+        if (flagSources != nullptr) env->DeleteLocalRef(flagSources);
+        env->DeleteLocalRef(infoClass);
+        return result;
+    } catch (std::exception& exception) {
+        LOGE("Error in queryVulkanSupport: %s", exception.what());
+        return nullptr;
+    } catch (...) {
+        LOGE("Error in queryVulkanSupport");
+        return nullptr;
+    }
+}
+
+JNIEXPORT jstring JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_coreIdentity(
+    JNIEnv* env,
+    jclass obj
+) {
+    try {
+        jstring result = newJniStringUtf8(env, LibretroDroid::getInstance().coreIdentity());
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            return nullptr;
+        }
+        return result;
+    } catch (std::exception& exception) {
+        LOGE("Error in coreIdentity: %s", exception.what());
+        return nullptr;
+    }
 }
 
 }

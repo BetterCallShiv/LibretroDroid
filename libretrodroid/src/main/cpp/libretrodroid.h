@@ -122,6 +122,7 @@ public:
     void* getCoreMemoryData(unsigned id);
     size_t getCoreMemorySize(unsigned id);
     bool isGameLoaded() const { return gameLoaded; }
+    std::string coreIdentity();
 
     bool requiresVideoRefresh() const;
     void clearRequiresVideoRefresh();
@@ -227,6 +228,12 @@ private:
 
     std::mutex coreLock;
     std::mutex inputMutex;
+
+    std::mutex identityMutex;
+    std::string coreLibraryName;
+    std::string coreLibraryVersion;
+    std::string coreLibraryPath;
+    std::string coreFileIdentity;
 
     std::unique_ptr<Core> core;
     std::unique_ptr<Audio> audio;

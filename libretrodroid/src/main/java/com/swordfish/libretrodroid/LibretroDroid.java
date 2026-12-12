@@ -248,4 +248,8 @@ public class LibretroDroid {
         String destDirPath,
         String[] ignoredEntries
     );
+
+    public static native VulkanSupportInfo queryVulkanSupport();
+
+    public static native String coreIdentity();
 }

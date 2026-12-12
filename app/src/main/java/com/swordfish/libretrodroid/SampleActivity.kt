@@ -17,12 +17,16 @@
 
 package com.swordfish.libretrodroid
 
+import android.graphics.Color
 import android.os.Bundle
+import android.os.SystemClock
 import android.util.Log
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.widget.FrameLayout
+import android.widget.ScrollView
+import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.flowWithLifecycle
@@ -30,13 +34,17 @@ import androidx.lifecycle.lifecycleScope
 import com.android.libretrodroid.R
 import com.swordfish.radialgamepad.library.RadialGamePad
 import com.swordfish.radialgamepad.library.event.Event
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class SampleActivity : AppCompatActivity() {
 
     companion object {
         private val TAG_LOG = SampleActivity::class.java.simpleName
+        private const val EXTRA_VULKAN_PROBE = "vulkan_probe"
     }
 
     private lateinit var retroView: GLRetroView
@@ -143,6 +151,80 @@ class SampleActivity : AppCompatActivity() {
                     handleRumbleEvent(it)
                 }
         }
+
+        if (intent.getBooleanExtra(EXTRA_VULKAN_PROBE, false)) {
+            showVulkanProbeScreen()
+        }
+    }
+
+    private fun showVulkanProbeScreen() {
+        val textView = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            setBackgroundColor(0xCC000000.toInt())
+            textSize = 11f
+            setPadding(16, 16, 16, 16)
+            text = "Vulkan probe running..."
+        }
+        val scrollView = ScrollView(this).apply { addView(textView) }
+        findViewById<FrameLayout>(android.R.id.content).addView(
+            scrollView,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT
+            )
+        )
+
+        lifecycleScope.launch {
+            val probeText = withContext(Dispatchers.IO) {
+                val threadName = Thread.currentThread().name
+                val firstStart = SystemClock.elapsedRealtimeNanos()
+                val info = LibretroDroid.queryVulkanSupport()
+                val firstEnd = SystemClock.elapsedRealtimeNanos()
+                val cached = LibretroDroid.queryVulkanSupport()
+                val secondEnd = SystemClock.elapsedRealtimeNanos()
+                formatProbe(info, cached, threadName, firstEnd - firstStart, secondEnd - firstEnd)
+            }
+            Log.i(TAG_LOG, probeText)
+            textView.text = probeText
+
+            retroView.getGLRetroEvents().first { it is GLRetroView.GLRetroEvents.FrameRendered }
+            val identity = withContext(Dispatchers.IO) { LibretroDroid.coreIdentity() }
+            Log.i(TAG_LOG, "Core identity: $identity")
+            textView.text = "$probeText\n\nCore identity:\n$identity"
+        }
+    }
+
+    private fun formatProbe(
+        info: VulkanSupportInfo?,
+        cached: VulkanSupportInfo?,
+        threadName: String,
+        firstCallNanos: Long,
+        secondCallNanos: Long,
+    ): String {
+        if (info == null) {
+            return "queryVulkanSupport returned null"
+        }
+        return buildString {
+            appendLine("available: ${info.available}")
+            appendLine("failureReason: ${info.failureReason.ifEmpty { "none" }}")
+            appendLine("loader: ${VulkanSupportInfo.versionName(info.loaderVersion)}")
+            appendLine("instance: ${VulkanSupportInfo.versionName(info.instanceVersion)}")
+            appendLine("device API: ${VulkanSupportInfo.versionName(info.deviceApiVersion)}")
+            appendLine("effective API: ${VulkanSupportInfo.versionName(info.effectiveApiVersion)}")
+            appendLine("device: ${info.deviceName} type ${info.deviceType}")
+            appendLine("vendor: 0x${Integer.toHexString(info.vendorId)} device: 0x${Integer.toHexString(info.deviceId)}")
+            appendLine("driver: 0x${java.lang.Long.toHexString(info.driverVersion)}")
+            appendLine("swapchain: ${info.swapchain}")
+            appendLine("storage16: ${info.storage16} storage8: ${info.storage8}")
+            appendLine("float16Int8: ${info.float16Int8} timelineSemaphore: ${info.timelineSemaphore}")
+            appendLine("externalMemoryHost: ${info.externalMemoryHost}")
+            appendLine()
+            appendLine(info.flagSources)
+            appendLine()
+            appendLine("thread: $threadName")
+            appendLine("first call: ${firstCallNanos / 1000} us")
+            appendLine("second call: ${secondCallNanos / 1000} us, same result: ${info == cached}")
+        }.trimEnd()
     }
 
     /* Pipe motion events to the GLRetroView */
