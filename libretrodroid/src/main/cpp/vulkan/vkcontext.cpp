@@ -1,5 +1,6 @@
 #include "vkcontext.h"
 
+#include <atomic>
 #include <cstring>
 #include <set>
 #include <string>
@@ -11,6 +12,40 @@ namespace {
 
 #ifndef NDEBUG
 const char* const VALIDATION_LAYER_NAME = "VK_LAYER_KHRONOS_validation";
+
+std::atomic<uint32_t> validationErrors {0};
+std::atomic<uint32_t> validationWarnings {0};
+
+VKAPI_ATTR VkBool32 VKAPI_CALL validationCallback(
+    VkDebugUtilsMessageSeverityFlagBitsEXT severity,
+    VkDebugUtilsMessageTypeFlagsEXT types,
+    const VkDebugUtilsMessengerCallbackDataEXT* data,
+    void* userData
+) {
+    const char* idName = data != nullptr && data->pMessageIdName != nullptr ? data->pMessageIdName : "";
+    const char* message = data != nullptr && data->pMessage != nullptr ? data->pMessage : "";
+    if ((severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) != 0) {
+        validationErrors++;
+        VKLOGE("validation error (type 0x%x) [%s] %s", types, idName, message);
+    } else if ((severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT) != 0) {
+        validationWarnings++;
+        VKLOGW("validation warning (type 0x%x) [%s] %s", types, idName, message);
+    } else {
+        VKLOGI("validation info (type 0x%x) [%s] %s", types, idName, message);
+    }
+    return VK_FALSE;
+}
+
+VkDebugUtilsMessengerCreateInfoEXT messengerCreateInfo() {
+    VkDebugUtilsMessengerCreateInfoEXT info {};
+    info.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT;
+    info.messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT;
+    info.messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT |
+        VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT |
+        VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT;
+    info.pfnUserCallback = validationCallback;
+    return info;
+}
 #endif
 
 template <typename T, typename F>
@@ -101,6 +136,8 @@ bool VulkanContext::createInstance() {
 
     std::vector<const char*> enabledLayers;
 #ifndef NDEBUG
+    bool enableDebugUtils = false;
+    VkDebugUtilsMessengerCreateInfoEXT debugCreateInfo = messengerCreateInfo();
     std::vector<VkLayerProperties> layerProperties;
     result = enumerateAll<VkLayerProperties>(
         [&](uint32_t* count, VkLayerProperties* data) {
@@ -117,7 +154,31 @@ bool VulkanContext::createInstance() {
             break;
         }
     }
-    VKLOGI("vkcontext: validation %s", enabledLayers.empty() ? "not present" : "enabled");
+    if (!enabledLayers.empty()) {
+        bool listed = extensions.count(VK_EXT_DEBUG_UTILS_EXTENSION_NAME) > 0;
+        if (!listed) {
+            std::vector<VkExtensionProperties> layerExtensions;
+            result = enumerateAll<VkExtensionProperties>(
+                [&](uint32_t* count, VkExtensionProperties* data) {
+                    return global->vkEnumerateInstanceExtensionProperties(VALIDATION_LAYER_NAME, count, data);
+                },
+                layerExtensions
+            );
+            if (result != VK_SUCCESS) {
+                VKLOGW("vkcontext: validation layer extensions not enumerated: %d", result);
+            }
+            listed = extensionNames(layerExtensions).count(VK_EXT_DEBUG_UTILS_EXTENSION_NAME) > 0;
+        }
+        if (listed) {
+            enableDebugUtils = true;
+            enabledExtensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+        }
+    }
+    VKLOGI(
+        "vkcontext: validation %s, VK_EXT_debug_utils %s",
+        enabledLayers.empty() ? "not present" : "enabled",
+        enableDebugUtils ? "enabled" : "not enabled"
+    );
 #endif
 
     VkApplicationInfo applicationInfo {};
@@ -135,6 +196,11 @@ bool VulkanContext::createInstance() {
     createInfo.ppEnabledLayerNames = enabledLayers.empty() ? nullptr : enabledLayers.data();
     createInfo.enabledExtensionCount = static_cast<uint32_t>(enabledExtensions.size());
     createInfo.ppEnabledExtensionNames = enabledExtensions.data();
+#ifndef NDEBUG
+    if (enableDebugUtils) {
+        createInfo.pNext = &debugCreateInfo;
+    }
+#endif
 
     VkInstance handle = VK_NULL_HANDLE;
     result = global->vkCreateInstance(&createInfo, nullptr, &handle);
@@ -163,6 +229,28 @@ bool VulkanContext::createInstance() {
     }
 
     instanceAlive = true;
+#ifndef NDEBUG
+    if (enableDebugUtils) {
+        auto createMessenger = reinterpret_cast<PFN_vkCreateDebugUtilsMessengerEXT>(
+            global->vkGetInstanceProcAddr(handle, "vkCreateDebugUtilsMessengerEXT")
+        );
+        auto destroyMessenger = reinterpret_cast<PFN_vkDestroyDebugUtilsMessengerEXT>(
+            global->vkGetInstanceProcAddr(handle, "vkDestroyDebugUtilsMessengerEXT")
+        );
+        if (createMessenger == nullptr || destroyMessenger == nullptr) {
+            VKLOGW("vkcontext: debug utils messenger functions not available");
+        } else {
+            result = createMessenger(handle, &debugCreateInfo, nullptr, &debugMessenger);
+            if (result != VK_SUCCESS) {
+                VKLOGW("vkcontext: vkCreateDebugUtilsMessengerEXT failed: %d", result);
+                debugMessenger = VK_NULL_HANDLE;
+            } else {
+                destroyDebugMessenger = destroyMessenger;
+                VKLOGI("vkcontext: validation messages logged under " LIBRETRODROID_VK_TAG);
+            }
+        }
+    }
+#endif
     VKLOGI(
         "vkcontext: instance %u.%u created (frontend), VK_KHR_get_physical_device_properties2 %s",
         VK_API_VERSION_MAJOR(apiVersion),
@@ -344,11 +432,25 @@ void VulkanContext::destroyInstance() {
     if (!instanceAlive) {
         return;
     }
+#ifndef NDEBUG
+    if (debugMessenger != VK_NULL_HANDLE && destroyDebugMessenger != nullptr) {
+        destroyDebugMessenger(instanceFns.instance, debugMessenger, nullptr);
+    }
+    debugMessenger = VK_NULL_HANDLE;
+    destroyDebugMessenger = nullptr;
+#endif
     instanceFns.vkDestroyInstance(instanceFns.instance, nullptr);
     instanceFns = VkInstanceFns();
     gpu = VK_NULL_HANDLE;
     instanceAlive = false;
     VKLOGI("vkcontext: instance destroyed");
+#ifndef NDEBUG
+    VKLOGI(
+        "vkcontext: validation totals so far: %u errors, %u warnings",
+        validationErrors.load(),
+        validationWarnings.load()
+    );
+#endif
 }
 
 void VulkanContext::destroy() {

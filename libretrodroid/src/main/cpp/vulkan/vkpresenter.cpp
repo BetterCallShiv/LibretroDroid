@@ -221,13 +221,19 @@ bool VulkanPresenter::createRenderPasses(VkFormat format) {
     attachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
     attachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
 
-    VkSubpassDependency clearDependency {};
-    clearDependency.srcSubpass = VK_SUBPASS_EXTERNAL;
-    clearDependency.dstSubpass = 0;
-    clearDependency.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-    clearDependency.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-    clearDependency.srcAccessMask = 0;
-    clearDependency.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    VkSubpassDependency dependencies[2] {};
+    dependencies[0].srcSubpass = VK_SUBPASS_EXTERNAL;
+    dependencies[0].dstSubpass = 0;
+    dependencies[0].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    dependencies[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    dependencies[0].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    dependencies[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    dependencies[1].srcSubpass = 0;
+    dependencies[1].dstSubpass = VK_SUBPASS_EXTERNAL;
+    dependencies[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    dependencies[1].dstStageMask = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+    dependencies[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    dependencies[1].dstAccessMask = 0;
 
     attachment.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     attachment.finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
@@ -238,8 +244,8 @@ bool VulkanPresenter::createRenderPasses(VkFormat format) {
     createInfo.pAttachments = &attachment;
     createInfo.subpassCount = 1;
     createInfo.pSubpasses = &subpass;
-    createInfo.dependencyCount = 1;
-    createInfo.pDependencies = &clearDependency;
+    createInfo.dependencyCount = 2;
+    createInfo.pDependencies = dependencies;
 
     VkResult result = dev.vkCreateRenderPass(dev.device, &createInfo, nullptr, &clearRenderPass);
     if (result != VK_SUCCESS) {
@@ -248,24 +254,8 @@ bool VulkanPresenter::createRenderPasses(VkFormat format) {
         return false;
     }
 
-    VkSubpassDependency markerDependencies[2] {};
-    markerDependencies[0].srcSubpass = VK_SUBPASS_EXTERNAL;
-    markerDependencies[0].dstSubpass = 0;
-    markerDependencies[0].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-    markerDependencies[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-    markerDependencies[0].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-    markerDependencies[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-    markerDependencies[1].srcSubpass = 0;
-    markerDependencies[1].dstSubpass = VK_SUBPASS_EXTERNAL;
-    markerDependencies[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-    markerDependencies[1].dstStageMask = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
-    markerDependencies[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-    markerDependencies[1].dstAccessMask = 0;
-
     attachment.initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     attachment.finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-    createInfo.dependencyCount = 2;
-    createInfo.pDependencies = markerDependencies;
 
     result = dev.vkCreateRenderPass(dev.device, &createInfo, nullptr, &markerRenderPass);
     if (result != VK_SUCCESS) {

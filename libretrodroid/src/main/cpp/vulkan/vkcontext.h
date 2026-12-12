@@ -36,6 +36,10 @@ private:
 
     VkInstanceFns instanceFns;
     VkDeviceFns deviceFns;
+#ifndef NDEBUG
+    VkDebugUtilsMessengerEXT debugMessenger = VK_NULL_HANDLE;
+    PFN_vkDestroyDebugUtilsMessengerEXT destroyDebugMessenger = nullptr;
+#endif
     VkPhysicalDevice gpu = VK_NULL_HANDLE;
     uint32_t queueFamily = 0;
     VkQueue graphicsQueue = VK_NULL_HANDLE;
