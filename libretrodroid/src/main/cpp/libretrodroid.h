@@ -96,7 +96,8 @@ public:
         bool enableMicrophone,
         bool duplicateFrames,
         std::optional<ImmersiveMode::Config> immersiveModeConfig,
-        const std::string& language
+        const std::string& language,
+        GraphicsApi graphicsApi
     );
     void resume();
     void step();
@@ -109,6 +110,8 @@ public:
     void loadGameFromPath(const std::string &gamePath);
     void loadGameFromBytes(const int8_t *data, size_t size);
     void loadGameFromVirtualFiles(std::vector<VFSFile> virtualFiles);
+    void vkRestoreSaveMemory(std::vector<int8_t>* sram, std::vector<int8_t>* rtc);
+    int takeVulkanLoadError();
 
     void onKeyEvent(unsigned int port, int action, int keyCode);
     void onMotionEvent(unsigned int port, unsigned int source, float xAxis, float yAxis);
@@ -179,6 +182,8 @@ private:
     float findDefaultAspectRatio(const retro_system_av_info &system_av_info);
     void afterGameLoad();
     void refreshAspectRatioLocked();
+    void finishVulkanGameLoad(bool loaded);
+    void destroyVulkanCoreLocked();
 
 protected:
     static void callback_hw_video_refresh(const void *data, unsigned width, unsigned height, size_t pitch);
@@ -200,6 +205,22 @@ private:
     bool preferLowLatencyAudio = false;
     bool rumbleEnabled = false;
     bool gameLoaded = false;
+
+    struct VulkanCoreCallCounts {
+        int init = 0;
+        int loadGame = 0;
+        int unloadGame = 0;
+        int deinit = 0;
+        int contextDestroy = 0;
+    };
+
+    GraphicsApi graphicsApi = GraphicsApi::OPENGL;
+    bool vkCoreInited = false;
+    bool vkCoreGameLoaded = false;
+    bool vkContextResetCalled = false;
+    bool sramRestored = false;
+    int vulkanLoadError = 0;
+    VulkanCoreCallCounts vulkanCoreCalls {};
 
     ShaderManager::Config fragmentShaderConfig = ShaderManager::Config {
         ShaderManager::Type::SHADER_DEFAULT, { }

@@ -39,6 +39,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 
 class SampleActivity : AppCompatActivity() {
 
@@ -47,6 +48,10 @@ class SampleActivity : AppCompatActivity() {
         private const val EXTRA_VULKAN_PROBE = "vulkan_probe"
         private const val EXTRA_GRAPHICS_API = "graphics_api"
         private const val GRAPHICS_API_VULKAN = "vulkan"
+        private const val EXTRA_CORE = "core"
+        private const val EXTRA_GAME = "game"
+        private const val DEFAULT_CORE = "libmgba_libretro_android.so"
+        private const val DEFAULT_GAME = "/data/data/com.android.gl2jni/files/example.gba"
     }
 
     private lateinit var retroView: GLRetroView
@@ -59,7 +64,7 @@ class SampleActivity : AppCompatActivity() {
         setContentView(R.layout.sample_activity)
 
         if (intent.getStringExtra(EXTRA_GRAPHICS_API) == GRAPHICS_API_VULKAN) {
-            showVulkanClearScreen()
+            showVulkanView()
             return
         }
 
@@ -164,10 +169,28 @@ class SampleActivity : AppCompatActivity() {
         }
     }
 
-    private fun showVulkanClearScreen() {
-        Log.i(TAG_LOG, "Graphics API: Vulkan clear screen")
-        val vulkanView = VulkanRetroView(this)
+    private fun showVulkanView() {
+        val coreFile = intent.getStringExtra(EXTRA_CORE) ?: DEFAULT_CORE
+        val gameFile = intent.getStringExtra(EXTRA_GAME) ?: DEFAULT_GAME
+        val data = GLRetroViewData(this).apply {
+            coreFilePath = coreFile
+            gameFilePath = gameFile
+            systemDirectory = filesDir.absolutePath
+            savesDirectory = filesDir.absolutePath
+            saveRAMState = readSideFile(gameFile, "srm")
+            rtcState = readSideFile(gameFile, "rtc")
+        }
+        Log.i(TAG_LOG, "Graphics API: Vulkan, core $coreFile, game $gameFile")
+        val vulkanView = VulkanRetroView(this, data)
         lifecycle.addObserver(vulkanView)
+        lifecycleScope.launch {
+            vulkanView.getGLRetroErrors()
+                .flowWithLifecycle(lifecycle, Lifecycle.State.CREATED)
+                .collect { errorCode ->
+                    val sramSize = LibretroDroid.serializeSRAM()?.size
+                    Log.e(TAG_LOG, "Vulkan view error $errorCode, serializeSRAM size ${sramSize ?: "null"}")
+                }
+        }
         findViewById<FrameLayout>(R.id.gamecontainer).addView(
             vulkanView,
             FrameLayout.LayoutParams(
@@ -175,6 +198,11 @@ class SampleActivity : AppCompatActivity() {
                 FrameLayout.LayoutParams.MATCH_PARENT
             )
         )
+    }
+
+    private fun readSideFile(gameFile: String, extension: String): ByteArray? {
+        val file = File(gameFile.substringBeforeLast('.') + "." + extension)
+        return if (file.isFile) file.readBytes() else null
     }
 
     private fun showVulkanProbeScreen() {

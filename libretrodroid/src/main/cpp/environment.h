@@ -34,6 +34,17 @@
 #include "log.h"
 #include "rumblestate.h"
 
+enum class GraphicsApi {
+    OPENGL = 0,
+    VULKAN = 1
+};
+
+enum class HwContextType {
+    NONE,
+    OPENGL,
+    VULKAN
+};
+
 class Environment {
 public:
     static Environment& getInstance()
@@ -68,6 +79,15 @@ public:
     );
 
     void setHWGLESVersion(unsigned majorVersion, unsigned minorVersion);
+
+    void setGraphicsApi(GraphicsApi api);
+    GraphicsApi getGraphicsApi() const { return graphicsApi; }
+    HwContextType getHwContextType() const;
+    bool isApiMismatch() const { return apiMismatch; }
+    bool isRequestedVulkan() const { return requestedVulkan; }
+    const struct retro_hw_render_context_negotiation_interface* getNegotiationInterface() const {
+        return negotiationInterface;
+    }
 
     void deinitialize();
 
@@ -129,6 +149,10 @@ private:
     bool environment_handle_get_variable(struct retro_variable* requested);
     bool environment_handle_set_controller_info(const struct retro_controller_info* received);
     bool environment_handle_set_hw_render(struct retro_hw_render_callback* hw_render_callback);
+    bool environment_handle_set_hw_render_vulkan_mode(struct retro_hw_render_callback* hw_render_callback);
+    bool environment_handle_vulkan_negotiation_support(struct retro_hw_render_context_negotiation_interface* iface);
+    bool environment_handle_set_vulkan_negotiation(const struct retro_hw_render_context_negotiation_interface* iface);
+    void traceVulkanEnv(const char* fmt, ...);
     bool environment_handle_get_vfs_interface(struct retro_vfs_interface_info* vfs_interface_info);
     bool environment_handle_get_microphone_interface(struct retro_microphone_interface* microphone_interface);
 
@@ -152,6 +176,13 @@ private:
     bool useDepth = false;
     bool useStencil = false;
     bool bottomLeftOrigin = false;
+
+    GraphicsApi graphicsApi = GraphicsApi::OPENGL;
+    HwContextType hwContextType = HwContextType::NONE;
+    bool apiMismatch = false;
+    bool requestedVulkan = false;
+    const struct retro_hw_render_context_negotiation_interface* negotiationInterface = nullptr;
+    std::unordered_set<std::string> vulkanEnvTrace;
 
     float screenRotation = 0;
     bool screenRotationUpdated = false;

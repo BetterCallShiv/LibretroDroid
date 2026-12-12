@@ -107,7 +107,43 @@ public class LibretroDroid {
     public static final int ERROR_VULKAN_DEVICE_LOST = 7;
     public static final int ERROR_GENERIC = -1;
 
+    public static final int GRAPHICS_API_OPENGL = 0;
+    public static final int GRAPHICS_API_VULKAN = 1;
+
     public static native void setDeviceGLESVersion(int majorVersion, int minorVersion);
+
+    public static void create(
+        int GLESVersion,
+        String coreFilePath,
+        String systemDir,
+        String savesDir,
+        Variable[] variables,
+        GLRetroShader shaderConfig,
+        float refreshRate,
+        boolean preferLowLatencyAudio,
+        boolean enableVirtualFileSystem,
+        boolean enableMicrophone,
+        boolean skipDuplicateFrames,
+        ImmersiveMode immersiveMode,
+        String language
+    ) {
+        create(
+            GLESVersion,
+            coreFilePath,
+            systemDir,
+            savesDir,
+            variables,
+            shaderConfig,
+            refreshRate,
+            preferLowLatencyAudio,
+            enableVirtualFileSystem,
+            enableMicrophone,
+            skipDuplicateFrames,
+            immersiveMode,
+            language,
+            GRAPHICS_API_OPENGL
+        );
+    }
 
     public static native void create(
         int GLESVersion,
@@ -122,7 +158,8 @@ public class LibretroDroid {
         boolean enableMicrophone,
         boolean skipDuplicateFrames,
         ImmersiveMode immersiveMode,
-        String language
+        String language,
+        int graphicsApi
     );
 
     public static native void loadGameFromPath(String gameFilePath);
@@ -254,6 +291,10 @@ public class LibretroDroid {
     public static native VulkanSupportInfo queryVulkanSupport();
 
     public static native String coreIdentity();
+
+    public static native void vkLoadGameFromPath(String gameFilePath, byte[] sram, byte[] rtc);
+    public static native void vkLoadGameFromBytes(byte[] gameFileBytes, byte[] sram, byte[] rtc);
+    public static native void vkLoadGameFromVirtualFiles(List<DetachedVirtualFile> virtualFiles, byte[] sram, byte[] rtc);
 
     public static native boolean vkAttachWindow(Surface surface);
     public static native boolean vkWindowChanged(int width, int height);

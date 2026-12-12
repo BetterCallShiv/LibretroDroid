@@ -48,6 +48,7 @@
 #include "errorcodes.h"
 #include "vfs/vfs.h"
 #include "vulkan/vkprobe.h"
+#include "vulkan/vkloader.h"
 
 namespace libretrodroid {
 
@@ -290,6 +291,11 @@ std::pair<int8_t*, size_t> LibretroDroid::serializeMemory(unsigned id) {
         return std::pair(nullptr, 0);
     }
 
+    if (graphicsApi == GraphicsApi::VULKAN && !sramRestored) {
+        VKLOGW("serialize memory %u refused: save memory was not restored in this session", id);
+        return std::pair(nullptr, 0);
+    }
+
     size_t size = core->retro_get_memory_size(id);
     void* memState = core->retro_get_memory_data(id);
     if (size == 0 || memState == nullptr) {
@@ -419,13 +425,23 @@ void LibretroDroid::create(
     bool enableMicrophone,
     bool duplicateFrames,
     std::optional<ImmersiveMode::Config> immersiveModeConfig,
-    const std::string& language
+    const std::string& language,
+    GraphicsApi graphicsApi
 ) {
     LOGD("Performing libretrodroid create");
 
     resetGlobalVariables();
 
+    this->graphicsApi = graphicsApi;
+    vkCoreInited = false;
+    vkCoreGameLoaded = false;
+    vkContextResetCalled = false;
+    sramRestored = false;
+    vulkanLoadError = 0;
+    vulkanCoreCalls = VulkanCoreCallCounts {};
+
     Environment::getInstance().initialize(systemDir, savesDir, &callback_get_current_framebuffer);
+    Environment::getInstance().setGraphicsApi(graphicsApi);
     Environment::getInstance().setHWGLESVersion(
         deviceGLESMajorVersion > 0 ? std::min(GLESVersion, deviceGLESMajorVersion) : GLESVersion,
         GLESVersion >= 3 ? deviceGLESMinorVersion : 0
@@ -457,10 +473,16 @@ void LibretroDroid::create(
 
     core->retro_init();
 
+    if (graphicsApi == GraphicsApi::VULKAN) {
+        vkCoreInited = true;
+        vulkanCoreCalls.init++;
+        VKLOGI("create: Vulkan mode, retro_init done");
+    }
+
     preferLowLatencyAudio = lowLatencyAudio;
 
     // HW accelerated cores are only supported on opengles 3.
-    if (Environment::getInstance().isUseHwAcceleration() && openglESVersion < 3) {
+    if (graphicsApi == GraphicsApi::OPENGL && Environment::getInstance().isUseHwAcceleration() && openglESVersion < 3) {
         core->retro_deinit();
         core = nullptr;
         throw LibretroDroidError("OpenGL ES 3 is required for this Core", ERROR_GL_NOT_COMPATIBLE);
@@ -490,6 +512,10 @@ void LibretroDroid::loadGameFromPath(const std::string& gamePath) {
     }
 
     bool result = core->retro_load_game(&game_info);
+    if (graphicsApi == GraphicsApi::VULKAN) {
+        finishVulkanGameLoad(result);
+        return;
+    }
     if (!result) {
         LOGE("Cannot load game. Leaving.");
         throw std::runtime_error("Cannot load game");
@@ -517,6 +543,10 @@ void LibretroDroid::loadGameFromBytes(const int8_t *data, size_t size) {
     }
 
     bool result = core->retro_load_game(&game_info);
+    if (graphicsApi == GraphicsApi::VULKAN) {
+        finishVulkanGameLoad(result);
+        return;
+    }
     if (!result) {
         LOGE("Cannot load game. Leaving.");
         throw std::runtime_error("Cannot load game");
@@ -558,6 +588,10 @@ void LibretroDroid::loadGameFromVirtualFiles(std::vector<VFSFile> virtualFiles) 
     }
 
     bool result = core->retro_load_game(&game_info);
+    if (graphicsApi == GraphicsApi::VULKAN) {
+        finishVulkanGameLoad(result);
+        return;
+    }
     if (!result) {
         LOGE("Cannot load game. Leaving.");
         throw std::runtime_error("Cannot load game");
@@ -573,7 +607,9 @@ void LibretroDroid::destroy() {
     gameLoaded = false;
     LOGD("Performing libretrodroid destroy");
 
-    if (core) {
+    if (core && graphicsApi == GraphicsApi::VULKAN) {
+        destroyVulkanCoreLocked();
+    } else if (core) {
         if (Environment::getInstance().getHwContextDestroy() != nullptr) {
             Environment::getInstance().getHwContextDestroy()();
         }
@@ -1123,6 +1159,140 @@ void LibretroDroid::afterGameLoad() {
     if (CoreIdentity::fileIdentityEnabled()) {
         CoreIdentity::logFileIdentityAsync(identityPath);
     }
+}
+
+namespace {
+
+const char* hwContextTypeName(HwContextType type) {
+    switch (type) {
+        case HwContextType::VULKAN:
+            return "vulkan";
+        case HwContextType::OPENGL:
+            return "opengl";
+        default:
+            return "none";
+    }
+}
+
+const char* yesNoText(bool value) {
+    return value ? "yes" : "no";
+}
+
+std::string describeRestore(const std::vector<int8_t>* bytes, bool restored) {
+    if (bytes == nullptr) {
+        return "none";
+    }
+    return std::to_string(bytes->size()) + " bytes " + (restored ? "ok" : "failed");
+}
+
+}
+
+void LibretroDroid::finishVulkanGameLoad(bool loaded) {
+    vulkanCoreCalls.loadGame++;
+    Environment& environment = Environment::getInstance();
+    if (loaded) {
+        vkCoreGameLoaded = true;
+    }
+
+    bool hookFail = loaded && environment.isRequestedVulkan() && VkProbe::debugHooks().forceLoadFail;
+    if (hookFail) {
+        VKLOGW("load: debug hook loadfail, treating a successful load as failed");
+    }
+
+    if (!loaded || hookFail) {
+        if (environment.isRequestedVulkan() || environment.isApiMismatch()) {
+            VKLOGE(
+                "load: retro_load_game failed, requestedVulkan=%s apiMismatch=%s -> ERROR_GRAPHICS_API_MISMATCH",
+                yesNoText(environment.isRequestedVulkan()),
+                yesNoText(environment.isApiMismatch())
+            );
+            vulkanLoadError = ERROR_GRAPHICS_API_MISMATCH;
+            throw LibretroDroidError("Vulkan-specific load failure", ERROR_GRAPHICS_API_MISMATCH);
+        }
+        VKLOGE("load: retro_load_game failed -> ERROR_LOAD_GAME");
+        vulkanLoadError = ERROR_LOAD_GAME;
+        throw LibretroDroidError("Cannot load game", ERROR_LOAD_GAME);
+    }
+
+    HwContextType hwContextType = environment.getHwContextType();
+    if (hwContextType != HwContextType::VULKAN) {
+        VKLOGE(
+            "load: core did not select Vulkan, hw context %s, apiMismatch=%s -> ERROR_GRAPHICS_API_MISMATCH",
+            hwContextTypeName(hwContextType),
+            yesNoText(environment.isApiMismatch())
+        );
+        vulkanLoadError = ERROR_GRAPHICS_API_MISMATCH;
+        throw LibretroDroidError("Core did not select Vulkan", ERROR_GRAPHICS_API_MISMATCH);
+    }
+
+    const auto* negotiation = environment.getNegotiationInterface();
+    if (negotiation != nullptr) {
+        VKLOGI("load: core selected Vulkan, negotiation interface version %u", negotiation->interface_version);
+    } else {
+        VKLOGI("load: core selected Vulkan, no negotiation interface");
+    }
+
+    afterGameLoad();
+}
+
+int LibretroDroid::takeVulkanLoadError() {
+    int error = vulkanLoadError;
+    vulkanLoadError = 0;
+    return error;
+}
+
+void LibretroDroid::vkRestoreSaveMemory(std::vector<int8_t>* sram, std::vector<int8_t>* rtc) {
+    if (graphicsApi != GraphicsApi::VULKAN || !gameLoaded) {
+        VKLOGE("load: save memory restore skipped, no Vulkan game loaded");
+        return;
+    }
+    bool sramOk = sram != nullptr && unserializeSRAM(sram->data(), sram->size());
+    bool rtcOk = rtc != nullptr && unserializeRTC(rtc->data(), rtc->size());
+    {
+        std::lock_guard<std::mutex> lock(coreLock);
+        sramRestored = true;
+    }
+    VKLOGI(
+        "load: SRAM restore %s, RTC restore %s, sramRestored=yes, before context creation",
+        describeRestore(sram, sramOk).c_str(),
+        describeRestore(rtc, rtcOk).c_str()
+    );
+}
+
+void LibretroDroid::destroyVulkanCoreLocked() {
+    auto contextDestroy = Environment::getInstance().getHwContextDestroy();
+    if (vkContextResetCalled && contextDestroy != nullptr) {
+        contextDestroy();
+        vulkanCoreCalls.contextDestroy++;
+    }
+    vkContextResetCalled = false;
+
+    if (vkCoreGameLoaded) {
+        core->retro_unload_game();
+        vulkanCoreCalls.unloadGame++;
+        vkCoreGameLoaded = false;
+    }
+
+    if (vkCoreInited) {
+        core->retro_deinit();
+        vulkanCoreCalls.deinit++;
+        vkCoreInited = false;
+    }
+
+#ifndef NDEBUG
+    VKLOGI(
+        "teardown: core calls retro_init=%d retro_load_game=%d retro_unload_game=%d retro_deinit=%d context_destroy=%d",
+        vulkanCoreCalls.init,
+        vulkanCoreCalls.loadGame,
+        vulkanCoreCalls.unloadGame,
+        vulkanCoreCalls.deinit,
+        vulkanCoreCalls.contextDestroy
+    );
+    if (vulkanCoreCalls.init > 1 || vulkanCoreCalls.loadGame > 1 || vulkanCoreCalls.unloadGame > 1 ||
+        vulkanCoreCalls.deinit > 1 || vulkanCoreCalls.contextDestroy > 1) {
+        VKLOGE("teardown: a core entry point was called more than once in this session");
+    }
+#endif
 }
 
 std::string LibretroDroid::coreIdentity() {

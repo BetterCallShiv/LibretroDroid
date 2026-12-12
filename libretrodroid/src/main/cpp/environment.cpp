@@ -23,6 +23,7 @@
 #include <cstring>
 #include <cstdio>
 #include <cmath>
+#include <cstdarg>
 #include <algorithm>
 #include <dlfcn.h>
 #include <EGL/egl.h>
@@ -35,6 +36,8 @@
 #include "vfs/vfsinterfacenegotiation.h"
 #include "vfs/vfs.h"
 #include "microphone/microphoneinterface.h"
+#include "vulkan/vkloader.h"
+#include <libretro_vulkan.h>
 
 void Environment::initialize(
     const std::string &requiredSystemDirectory,
@@ -49,6 +52,123 @@ void Environment::initialize(
 void Environment::setHWGLESVersion(unsigned majorVersion, unsigned minorVersion) {
     hwGLESMajorVersion = majorVersion;
     hwGLESMinorVersion = minorVersion;
+}
+
+void Environment::setGraphicsApi(GraphicsApi api) {
+    graphicsApi = api;
+    hwContextType = HwContextType::NONE;
+    apiMismatch = false;
+    requestedVulkan = false;
+    negotiationInterface = nullptr;
+    vulkanEnvTrace.clear();
+}
+
+HwContextType Environment::getHwContextType() const {
+    if (graphicsApi == GraphicsApi::VULKAN) {
+        return hwContextType;
+    }
+    return useHWAcceleration ? HwContextType::OPENGL : HwContextType::NONE;
+}
+
+void Environment::traceVulkanEnv(const char* fmt, ...) {
+    char line[256];
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(line, sizeof(line), fmt, args);
+    va_end(args);
+    if (vulkanEnvTrace.insert(line).second) {
+        VKLOGI("env: %s", line);
+    }
+}
+
+bool Environment::environment_handle_set_hw_render_vulkan_mode(struct retro_hw_render_callback* hw_render_callback) {
+    if (hw_render_callback == nullptr) {
+        traceVulkanEnv("SET_HW_RENDER null -> false");
+        return false;
+    }
+    switch (hw_render_callback->context_type) {
+        case RETRO_HW_CONTEXT_NONE:
+        case RETRO_HW_CONTEXT_DUMMY:
+            hwContextType = HwContextType::NONE;
+            useHWAcceleration = false;
+            useDepth = false;
+            useStencil = false;
+            bottomLeftOrigin = false;
+            hw_context_destroy = nullptr;
+            hw_context_reset = nullptr;
+            traceVulkanEnv("SET_HW_RENDER type=%d (no HW) -> true", hw_render_callback->context_type);
+            return true;
+        case RETRO_HW_CONTEXT_VULKAN:
+            hwContextType = HwContextType::VULKAN;
+            useHWAcceleration = true;
+            requestedVulkan = true;
+            useDepth = false;
+            useStencil = false;
+            bottomLeftOrigin = false;
+            hw_context_destroy = hw_render_callback->context_destroy;
+            hw_context_reset = hw_render_callback->context_reset;
+            traceVulkanEnv(
+                "SET_HW_RENDER VULKAN version=%u.%u context_reset=%s context_destroy=%s -> true",
+                hw_render_callback->version_major,
+                hw_render_callback->version_minor,
+                hw_render_callback->context_reset != nullptr ? "yes" : "no",
+                hw_render_callback->context_destroy != nullptr ? "yes" : "no"
+            );
+            return true;
+        case RETRO_HW_CONTEXT_OPENGLES2:
+        case RETRO_HW_CONTEXT_OPENGLES3:
+        case RETRO_HW_CONTEXT_OPENGLES_VERSION:
+            apiMismatch = true;
+            traceVulkanEnv(
+                "SET_HW_RENDER GLES type=%d version=%u.%u -> false (api mismatch)",
+                hw_render_callback->context_type,
+                hw_render_callback->version_major,
+                hw_render_callback->version_minor
+            );
+            return false;
+        default:
+            traceVulkanEnv("SET_HW_RENDER type=%d -> false (unsupported)", hw_render_callback->context_type);
+            return false;
+    }
+}
+
+bool Environment::environment_handle_vulkan_negotiation_support(struct retro_hw_render_context_negotiation_interface* iface) {
+    if (iface == nullptr) {
+        traceVulkanEnv("GET_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE_SUPPORT null -> false");
+        return false;
+    }
+    if (iface->interface_type == RETRO_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE_VULKAN) {
+        iface->interface_version = RETRO_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE_VULKAN_VERSION;
+    } else {
+        iface->interface_version = 0;
+    }
+    traceVulkanEnv(
+        "GET_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE_SUPPORT type=%d -> version %u, true",
+        iface->interface_type,
+        iface->interface_version
+    );
+    return true;
+}
+
+bool Environment::environment_handle_set_vulkan_negotiation(const struct retro_hw_render_context_negotiation_interface* iface) {
+    if (iface == nullptr) {
+        traceVulkanEnv("SET_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE null -> false");
+        return false;
+    }
+    if (iface->interface_type != RETRO_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE_VULKAN) {
+        traceVulkanEnv(
+            "SET_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE type=%d version=%u -> false",
+            iface->interface_type,
+            iface->interface_version
+        );
+        return false;
+    }
+    negotiationInterface = iface;
+    traceVulkanEnv(
+        "SET_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE VULKAN version=%u -> true",
+        iface->interface_version
+    );
+    return true;
 }
 
 void Environment::deinitialize() {
@@ -70,6 +190,12 @@ void Environment::deinitialize() {
     useDepth = false;
     useStencil = false;
     bottomLeftOrigin = false;
+    graphicsApi = GraphicsApi::OPENGL;
+    hwContextType = HwContextType::NONE;
+    apiMismatch = false;
+    requestedVulkan = false;
+    negotiationInterface = nullptr;
+    vulkanEnvTrace.clear();
     screenRotation = 0;
     screenRotationUpdated = false;
     useVirtualFileSystem = false;
@@ -381,6 +507,11 @@ bool Environment::handle_callback_environment(unsigned cmd, void *data) {
 
         case RETRO_ENVIRONMENT_GET_PREFERRED_HW_RENDER: {
             LOGD("Called RETRO_ENVIRONMENT_GET_PREFERRED_HW_RENDER");
+            if (graphicsApi == GraphicsApi::VULKAN) {
+                *((unsigned*) data) = retro_hw_context_type::RETRO_HW_CONTEXT_VULKAN;
+                traceVulkanEnv("GET_PREFERRED_HW_RENDER -> VULKAN");
+                return true;
+            }
             *((unsigned*) data) = (hwGLESMajorVersion >= 3)
                 ? retro_hw_context_type::RETRO_HW_CONTEXT_OPENGLES3
                 : retro_hw_context_type::RETRO_HW_CONTEXT_OPENGLES2;
@@ -389,7 +520,36 @@ bool Environment::handle_callback_environment(unsigned cmd, void *data) {
 
         case RETRO_ENVIRONMENT_SET_HW_RENDER:
             LOGD("Called RETRO_ENVIRONMENT_SET_HW_RENDER");
+            if (graphicsApi == GraphicsApi::VULKAN) {
+                return environment_handle_set_hw_render_vulkan_mode(static_cast<struct retro_hw_render_callback*>(data));
+            }
             return environment_handle_set_hw_render(static_cast<struct retro_hw_render_callback*>(data));
+
+        case RETRO_ENVIRONMENT_GET_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE_SUPPORT:
+            if (graphicsApi == GraphicsApi::VULKAN) {
+                return environment_handle_vulkan_negotiation_support(
+                    static_cast<struct retro_hw_render_context_negotiation_interface*>(data)
+                );
+            }
+            LOGD("callback environment has been called: %u", cmd);
+            return false;
+
+        case RETRO_ENVIRONMENT_SET_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE:
+            if (graphicsApi == GraphicsApi::VULKAN) {
+                return environment_handle_set_vulkan_negotiation(
+                    static_cast<const struct retro_hw_render_context_negotiation_interface*>(data)
+                );
+            }
+            LOGD("callback environment has been called: %u", cmd);
+            return false;
+
+        case RETRO_ENVIRONMENT_GET_HW_RENDER_INTERFACE:
+            if (graphicsApi == GraphicsApi::VULKAN) {
+                traceVulkanEnv("GET_HW_RENDER_INTERFACE -> false (no context yet)");
+                return false;
+            }
+            LOGD("callback environment has been called: %u", cmd);
+            return false;
 
         case RETRO_ENVIRONMENT_GET_RUMBLE_INTERFACE:
             LOGD("Called RETRO_ENVIRONMENT_GET_RUMBLE_INTERFACE");

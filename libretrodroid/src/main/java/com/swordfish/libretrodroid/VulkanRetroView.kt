@@ -1,7 +1,9 @@
 package com.swordfish.libretrodroid
 
 import android.content.Context
+import android.hardware.display.DisplayManager
 import android.util.Log
+import android.view.Display
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
@@ -13,6 +15,7 @@ import androidx.lifecycle.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.launch
+import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -20,7 +23,10 @@ import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
-class VulkanRetroView(context: Context) : SurfaceView(context), SurfaceHolder.Callback, LifecycleObserver {
+class VulkanRetroView(
+    context: Context,
+    private val data: GLRetroViewData
+) : SurfaceView(context), SurfaceHolder.Callback, LifecycleObserver {
 
     private sealed class WindowEvent {
         class Attach(val surface: Surface) : WindowEvent()
@@ -73,7 +79,12 @@ class VulkanRetroView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
 
     private var swapchainReady = false
     private var nativeEnabled = false
+    private var coreCreateAttempted = false
+    private var gameLoadAttempted = false
+    private var gameLoaded = false
+    private var aborted = false
 
+    private val retroErrors = MutableSharedFlow<Int>(1)
     private val rumbleEventsSubject = MutableSharedFlow<RumbleEvent>()
     private var lifecycle: Lifecycle? = null
 
@@ -169,6 +180,10 @@ class VulkanRetroView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
         return rumbleEventsSubject
     }
 
+    fun getGLRetroErrors(): Flow<Int> {
+        return retroErrors
+    }
+
     private fun sendRumbleEvent(port: Int, strengthWeak: Float, strengthStrong: Float) {
         lifecycle?.coroutineScope?.launch {
             rumbleEventsSubject.emit(RumbleEvent(port, strengthWeak, strengthStrong))
@@ -238,6 +253,9 @@ class VulkanRetroView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
     private fun renderLoop() {
         try {
             nativeEnabled = awaitPreviousRelease()
+            if (nativeEnabled) {
+                createCore()
+            }
             while (true) {
                 val tasks: List<RenderTask>
                 val events: List<WindowEvent>
@@ -273,6 +291,10 @@ class VulkanRetroView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
             Log.e(TAG_LOG, "RetroVkThread failed", e)
         } finally {
             if (nativeEnabled) {
+                if (coreCreateAttempted) {
+                    runCatching { LibretroDroid.destroy() }
+                        .onFailure { Log.e(TAG_LOG, "destroy failed", it) }
+                }
                 runCatching { LibretroDroid.vkReleaseContext() }
                     .onFailure { Log.e(TAG_LOG, "vkReleaseContext failed", it) }
             }
@@ -304,16 +326,22 @@ class VulkanRetroView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
             val later = events.subList(index + 1, events.size)
             when (event) {
                 is WindowEvent.Attach -> {
-                    if (nativeEnabled && later.none { it is WindowEvent.Detach }) {
-                        swapchainReady = false
-                        if (!LibretroDroid.vkAttachWindow(event.surface)) {
-                            Log.e(TAG_LOG, "vkAttachWindow failed")
+                    if (canUseCore() && later.none { it is WindowEvent.Detach }) {
+                        if (!gameLoadAttempted) {
+                            loadGame()
+                        }
+                        if (gameLoaded && !aborted) {
+                            swapchainReady = false
+                            if (!LibretroDroid.vkAttachWindow(event.surface)) {
+                                Log.e(TAG_LOG, "vkAttachWindow failed")
+                            }
                         }
                     }
                 }
                 is WindowEvent.Changed -> {
                     if (later.none { it is WindowEvent.Changed || it is WindowEvent.Detach }) {
-                        swapchainReady = nativeEnabled && LibretroDroid.vkWindowChanged(event.width, event.height)
+                        swapchainReady = canUseCore() && gameLoaded &&
+                            LibretroDroid.vkWindowChanged(event.width, event.height)
                     }
                 }
                 is WindowEvent.Detach -> {
@@ -325,6 +353,92 @@ class VulkanRetroView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
                 }
             }
         }
+    }
+
+    private fun canUseCore(): Boolean {
+        return nativeEnabled && coreCreateAttempted && !aborted
+    }
+
+    private fun createCore() {
+        coreCreateAttempted = true
+        runNative {
+            LibretroDroid.create(
+                VULKAN_GLES_VERSION,
+                data.coreFilePath,
+                data.systemDirectory,
+                data.savesDirectory,
+                data.variables,
+                GLRetroShader(LibretroDroid.SHADER_DEFAULT),
+                defaultRefreshRate(),
+                data.preferLowLatencyAudio,
+                data.gameVirtualFiles.isNotEmpty(),
+                data.enableMicrophone,
+                data.skipDuplicateFrames,
+                null,
+                Locale.getDefault().language,
+                LibretroDroid.GRAPHICS_API_VULKAN
+            )
+            LibretroDroid.setRumbleEnabled(data.rumbleEventsEnabled)
+            LibretroDroid.setViewportAlignment(data.viewportAlignment.value)
+            LibretroDroid.setAspectRatioMode(data.aspectRatioMode.value)
+            LibretroDroid.setOverscanCrop(
+                data.overscanCrop.left,
+                data.overscanCrop.top,
+                data.overscanCrop.right,
+                data.overscanCrop.bottom
+            )
+        }
+    }
+
+    private fun loadGame() {
+        gameLoadAttempted = true
+        runNative {
+            val sram = data.saveRAMState
+            val rtc = data.rtcState
+            val gameFilePath = data.gameFilePath
+            val gameFileBytes = data.gameFileBytes
+            val gameVirtualFiles = data.gameVirtualFiles
+            when {
+                gameFilePath != null -> LibretroDroid.vkLoadGameFromPath(gameFilePath, sram, rtc)
+                gameFileBytes != null -> LibretroDroid.vkLoadGameFromBytes(gameFileBytes, sram, rtc)
+                gameVirtualFiles.isNotEmpty() -> LibretroDroid.vkLoadGameFromVirtualFiles(
+                    gameVirtualFiles.map { DetachedVirtualFile(it.virtualPath, it.fileDescriptor.detachFd()) },
+                    sram,
+                    rtc
+                )
+                else -> throw RetroException(LibretroDroid.ERROR_LOAD_GAME)
+            }
+            data.saveRAMState = null
+            data.rtcState = null
+            gameLoaded = true
+        }
+    }
+
+    private fun runNative(block: () -> Unit) {
+        try {
+            block()
+        } catch (e: RetroException) {
+            abort(e.errorCode)
+        } catch (e: Exception) {
+            Log.e(TAG_LOG, "Error in VulkanRetroView", e)
+            abort(LibretroDroid.ERROR_GENERIC)
+        }
+    }
+
+    private fun abort(errorCode: Int) {
+        aborted = true
+        swapchainReady = false
+        Log.e(TAG_LOG, "Vulkan session stopped with error $errorCode")
+        retroErrors.tryEmit(errorCode)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun defaultRefreshRate(): Float {
+        val displayManager = context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+        return displayManager?.getDisplay(Display.DEFAULT_DISPLAY)
+            ?.refreshRate
+            ?.takeIf { it > 0f }
+            ?: DEFAULT_REFRESH_RATE
     }
 
     private fun renderFrame() {
@@ -349,6 +463,8 @@ class VulkanRetroView(context: Context) : SurfaceView(context), SurfaceHolder.Ca
         private const val TASK_RUNNING = 1
         private const val TASK_DONE = 2
         private const val TASK_CANCELLED = 3
+        private const val VULKAN_GLES_VERSION = 3
+        private const val DEFAULT_REFRESH_RATE = 60f
 
         private val lastRelease = AtomicReference<CountDownLatch?>(null)
     }

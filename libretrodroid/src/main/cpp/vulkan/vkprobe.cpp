@@ -672,17 +672,20 @@ VulkanProbeDebugHooks VkProbe::debugHooks() {
             hooks.hide8BitStorage = true;
         } else if (token == "loader10") {
             hooks.forceLoader10 = true;
+        } else if (token == "loadfail") {
+            hooks.forceLoadFail = true;
         } else if (!token.empty()) {
             VKLOGW("vkprobe: unknown debug hook %s", token.c_str());
         }
     }
     VKLOGW(
-        "vkprobe: debug hooks %s: nodlopen=%s cpu=%s no8bit=%s loader10=%s",
+        "vkprobe: debug hooks %s: nodlopen=%s cpu=%s no8bit=%s loader10=%s loadfail=%s",
         value,
         yesNo(hooks.failDlopen),
         yesNo(hooks.forceCpuDevice),
         yesNo(hooks.hide8BitStorage),
-        yesNo(hooks.forceLoader10)
+        yesNo(hooks.forceLoader10),
+        yesNo(hooks.forceLoadFail)
     );
 #endif
     return hooks;

@@ -19,6 +19,7 @@
 
 #include <EGL/egl.h>
 
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -64,6 +65,37 @@ namespace {
 std::mutex vulkanViewMutex;
 std::unique_ptr<VulkanContext> vulkanViewContext;
 std::unique_ptr<VulkanPresenter> vulkanViewPresenter;
+
+std::unique_ptr<std::vector<int8_t>> optionalBytesFromJava(JNIEnv* env, jbyteArray array) {
+    if (array == nullptr) {
+        return nullptr;
+    }
+    jsize size = env->GetArrayLength(array);
+    auto bytes = std::make_unique<std::vector<int8_t>>(static_cast<size_t>(size));
+    if (size > 0) {
+        env->GetByteArrayRegion(array, 0, size, reinterpret_cast<jbyte*>(bytes->data()));
+    }
+    return bytes;
+}
+
+void vulkanLoadAndRestore(
+    JNIEnv* env,
+    const char* name,
+    jbyteArray sram,
+    jbyteArray rtc,
+    const std::function<void()>& load
+) {
+    try {
+        auto sramBytes = optionalBytesFromJava(env, sram);
+        auto rtcBytes = optionalBytesFromJava(env, rtc);
+        load();
+        LibretroDroid::getInstance().vkRestoreSaveMemory(sramBytes.get(), rtcBytes.get());
+    } catch (std::exception& exception) {
+        LOGE("Error in %s: %s", name, exception.what());
+        int errorCode = LibretroDroid::getInstance().takeVulkanLoadError();
+        JavaUtils::throwRetroException(env, errorCode != 0 ? errorCode : ERROR_LOAD_GAME);
+    }
+}
 
 void releaseVulkanView() {
     if (vulkanViewPresenter) {
@@ -494,7 +526,8 @@ JNIEXPORT void JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_create(
     jboolean enableMicrophone,
     jboolean skipDuplicateFrames,
     jobject immersiveMode,
-    jstring language
+    jstring language,
+    jint graphicsApi
 ) {
     try {
         auto corePath = JniString(env, soFilePath);
@@ -543,7 +576,8 @@ JNIEXPORT void JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_create(
             enableMicrophone,
             skipDuplicateFrames,
             parsedConfig,
-            deviceLanguage.stdString()
+            deviceLanguage.stdString(),
+            graphicsApi == 1 ? GraphicsApi::VULKAN : GraphicsApi::OPENGL
         );
 
     } catch (libretrodroid::LibretroDroidError& exception) {
@@ -1278,6 +1312,74 @@ JNIEXPORT jstring JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_coreIde
         LOGE("Error in coreIdentity: %s", exception.what());
         return nullptr;
     }
+}
+
+JNIEXPORT void JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_vkLoadGameFromPath(
+    JNIEnv* env,
+    jclass obj,
+    jstring gameFilePath,
+    jbyteArray sram,
+    jbyteArray rtc
+) {
+    vulkanLoadAndRestore(env, "vkLoadGameFromPath", sram, rtc, [&]() {
+        auto gamePath = JniString(env, gameFilePath);
+        LibretroDroid::getInstance().loadGameFromPath(gamePath.stdString());
+    });
+}
+
+JNIEXPORT void JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_vkLoadGameFromBytes(
+    JNIEnv* env,
+    jclass obj,
+    jbyteArray gameFileBytes,
+    jbyteArray sram,
+    jbyteArray rtc
+) {
+    vulkanLoadAndRestore(env, "vkLoadGameFromBytes", sram, rtc, [&]() {
+        size_t size = env->GetArrayLength(gameFileBytes);
+        auto* data = new int8_t[size];
+        env->GetByteArrayRegion(
+            gameFileBytes,
+            0,
+            size,
+            reinterpret_cast<int8_t*>(data)
+        );
+        LibretroDroid::getInstance().loadGameFromBytes(data, size);
+    });
+}
+
+JNIEXPORT void JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_vkLoadGameFromVirtualFiles(
+    JNIEnv* env,
+    jclass obj,
+    jobject virtualFileList,
+    jbyteArray sram,
+    jbyteArray rtc
+) {
+    vulkanLoadAndRestore(env, "vkLoadGameFromVirtualFiles", sram, rtc, [&]() {
+        jmethodID getVirtualFileMethodID = env->GetMethodID(
+            env->FindClass("com/swordfish/libretrodroid/DetachedVirtualFile"),
+            "getVirtualPath",
+            "()Ljava/lang/String;"
+        );
+        jmethodID getFileDescriptorMethodID = env->GetMethodID(
+            env->FindClass("com/swordfish/libretrodroid/DetachedVirtualFile"),
+            "getFileDescriptor",
+            "()I"
+        );
+
+        std::vector<VFSFile> virtualFiles;
+
+        JavaUtils::forEachOnJavaIterable(env, virtualFileList, [&](jobject item) {
+            JniString virtualFileName(env, (jstring) env->CallObjectMethod(
+                item,
+                getVirtualFileMethodID
+            ));
+
+            int fileDescriptor = env->CallIntMethod(item, getFileDescriptorMethodID);
+            virtualFiles.emplace_back(VFSFile(virtualFileName.stdString(), fileDescriptor));
+        });
+
+        LibretroDroid::getInstance().loadGameFromVirtualFiles(std::move(virtualFiles));
+    });
 }
 
 JNIEXPORT jboolean JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_vkAttachWindow(
