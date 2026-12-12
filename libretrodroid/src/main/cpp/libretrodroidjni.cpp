@@ -115,6 +115,52 @@ void releaseVulkanView() {
     }
 }
 
+jint attachVulkanWindow(JNIEnv* env, jobject surface, VulkanHwRender*& hwRender) {
+    std::lock_guard<std::mutex> lock(vulkanViewMutex);
+    bool initDone = vulkanViewContext && vulkanViewContext->isDeviceAlive() && vulkanViewContext->hwRender() != nullptr;
+    jint failure = initDone ? VK_ATTACH_WINDOW_FAILED : VK_ATTACH_CONTEXT_FAILED;
+    if (surface == nullptr) {
+        LOGE("vkAttachWindow: null surface");
+        return failure;
+    }
+    ANativeWindow* window = ANativeWindow_fromSurface(env, surface);
+    if (window == nullptr) {
+        LOGE("vkAttachWindow: ANativeWindow_fromSurface returned null");
+        return failure;
+    }
+    if (!vulkanViewContext) {
+        vulkanViewContext = std::make_unique<VulkanContext>();
+    }
+    const Environment& environment = Environment::getInstance();
+    auto negotiation = reinterpret_cast<const struct retro_hw_render_context_negotiation_interface_vulkan*>(
+        environment.getNegotiationInterface()
+    );
+    if (!vulkanViewContext->createInstance(negotiation, environment.getNegotiationMaxVersion())) {
+        ANativeWindow_release(window);
+        return failure;
+    }
+    if (!vulkanViewPresenter) {
+        vulkanViewPresenter = std::make_unique<VulkanPresenter>(*vulkanViewContext);
+    }
+    if (!vulkanViewPresenter->attachWindow(window)) {
+        return failure;
+    }
+    if (!vulkanViewContext->isDeviceAlive() && !vulkanViewContext->createDevice(vulkanViewPresenter->surface())) {
+        vulkanViewPresenter->detachWindow();
+        return failure;
+    }
+    if (!vulkanViewContext->createHwRender()) {
+        vulkanViewPresenter->detachWindow();
+        return failure;
+    }
+    if (!vulkanViewPresenter->createDeviceObjects() || !vulkanViewPresenter->checkPresentSupport()) {
+        vulkanViewPresenter->detachWindow();
+        return failure;
+    }
+    hwRender = vulkanViewContext->hwRender();
+    return VK_ATTACH_OK;
+}
+
 }
 
 extern "C" {
@@ -1399,48 +1445,24 @@ JNIEXPORT jint JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_vkAttachWi
             std::lock_guard<std::mutex> lock(vulkanViewMutex);
             releaseVulkanView();
         });
-        std::lock_guard<std::mutex> lock(vulkanViewMutex);
-        bool initDone = vulkanViewContext && vulkanViewContext->isDeviceAlive();
-        jint failure = initDone ? VK_ATTACH_WINDOW_FAILED : VK_ATTACH_CONTEXT_FAILED;
-        if (surface == nullptr) {
-            LOGE("vkAttachWindow: null surface");
-            return failure;
+        VulkanHwRender* hwRender = nullptr;
+        jint attachResult = attachVulkanWindow(env, surface, hwRender);
+        if (attachResult == VK_ATTACH_OK && hwRender != nullptr) {
+            LibretroDroid::getInstance().vkContextReset(hwRender);
         }
-        ANativeWindow* window = ANativeWindow_fromSurface(env, surface);
-        if (window == nullptr) {
-            LOGE("vkAttachWindow: ANativeWindow_fromSurface returned null");
-            return failure;
-        }
-        if (!vulkanViewContext) {
-            vulkanViewContext = std::make_unique<VulkanContext>();
-        }
-        const Environment& environment = Environment::getInstance();
-        auto negotiation = reinterpret_cast<const struct retro_hw_render_context_negotiation_interface_vulkan*>(
-            environment.getNegotiationInterface()
-        );
-        if (!vulkanViewContext->createInstance(negotiation, environment.getNegotiationMaxVersion())) {
-            ANativeWindow_release(window);
-            return failure;
-        }
-        if (!vulkanViewPresenter) {
-            vulkanViewPresenter = std::make_unique<VulkanPresenter>(*vulkanViewContext);
-        }
-        if (!vulkanViewPresenter->attachWindow(window)) {
-            return failure;
-        }
-        if (!vulkanViewContext->isDeviceAlive() && !vulkanViewContext->createDevice(vulkanViewPresenter->surface())) {
-            vulkanViewPresenter->detachWindow();
-            return failure;
-        }
-        if (!vulkanViewPresenter->createDeviceObjects() || !vulkanViewPresenter->checkPresentSupport()) {
-            vulkanViewPresenter->detachWindow();
-            return failure;
-        }
-        return VK_ATTACH_OK;
+        return attachResult;
     } catch (std::exception& exception) {
         LOGE("Error in vkAttachWindow: %s", exception.what());
         return VK_ATTACH_WINDOW_FAILED;
     }
+}
+
+JNIEXPORT jboolean JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_vkStepFrame(
+    JNIEnv* env,
+    jclass obj,
+    jobject retroView
+) {
+    return runStepWithCallbacks(env, retroView) ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT jboolean JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_vkWindowChanged(

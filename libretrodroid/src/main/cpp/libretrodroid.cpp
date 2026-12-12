@@ -49,6 +49,7 @@
 #include "vfs/vfs.h"
 #include "vulkan/vkprobe.h"
 #include "vulkan/vkloader.h"
+#include "vulkan/vkcontext.h"
 
 namespace libretrodroid {
 
@@ -440,6 +441,8 @@ void LibretroDroid::create(
     vulkanLoadError = 0;
     vulkanCoreCalls = VulkanCoreCallCounts {};
     vulkanTeardownHook = nullptr;
+    vulkanHwRender = nullptr;
+    vkDeviceLostLogged = false;
 
     Environment::getInstance().initialize(systemDir, savesDir, &callback_get_current_framebuffer);
     Environment::getInstance().setGraphicsApi(graphicsApi);
@@ -692,8 +695,13 @@ void LibretroDroid::step() {
 
 bool LibretroDroid::stepFrame() {
     std::lock_guard<std::mutex> lock(coreLock);
+    VkLockOrder::ScopedCoreLock coreLockMark(graphicsApi == GraphicsApi::VULKAN);
 
     if (!gameLoaded || !core) {
+        return false;
+    }
+
+    if (graphicsApi == GraphicsApi::VULKAN && !canStepVulkanLocked()) {
         return false;
     }
 
@@ -742,7 +750,11 @@ bool LibretroDroid::stepFrame() {
                 suppressInputCallback.store(true, std::memory_order_release);
                 suppressAudioCallback = true;
                 singleSampleFrames = 0;
-                core->retro_run();
+                if (graphicsApi == GraphicsApi::VULKAN) {
+                    runVulkanCoreFrame();
+                } else {
+                    core->retro_run();
+                }
                 singleSampleFrames = 0;
                 suppressAudioCallback = false;
                 suppressInputCallback.store(false, std::memory_order_release);
@@ -771,7 +783,11 @@ bool LibretroDroid::stepFrame() {
             audio->setMuted(false);
         }
         for (size_t i = 0; i < frames * frameSpeed; i++) {
-            core->retro_run();
+            if (graphicsApi == GraphicsApi::VULKAN) {
+                runVulkanCoreFrame();
+            } else {
+                core->retro_run();
+            }
             RetroAchievementsManager::getInstance().doFrame();
         }
         flushSingleAudioSamples();
@@ -997,6 +1013,13 @@ void LibretroDroid::handleVideoRefresh(
     unsigned int height,
     size_t pitch
 ) {
+    if (graphicsApi == GraphicsApi::VULKAN) {
+        if (vulkanHwRender != nullptr) {
+            bool valid = data == RETRO_HW_FRAME_BUFFER_VALID;
+            vulkanHwRender->onVideoRefresh(valid, data != nullptr && !valid);
+        }
+        return;
+    }
     if (video) {
         video->onNewFrame(data, width, height, pitch);
 
@@ -1265,13 +1288,64 @@ void LibretroDroid::vkRestoreSaveMemory(std::vector<int8_t>* sram, std::vector<i
     );
 }
 
+void LibretroDroid::vkContextReset(VulkanHwRender* hwRender) {
+    std::lock_guard<std::mutex> lock(coreLock);
+    VkLockOrder::ScopedCoreLock coreLockMark(true);
+    if (graphicsApi != GraphicsApi::VULKAN || hwRender == nullptr || !vkCoreGameLoaded || !gameLoaded) {
+        VKLOGE("context: context_reset skipped, no Vulkan game or no HW render interface");
+        return;
+    }
+    if (vkContextResetCalled) {
+        return;
+    }
+    vulkanHwRender = hwRender;
+    Environment::getInstance().setVulkanHwRenderInterface(hwRender->hwRenderInterface());
+    vkContextResetCalled = true;
+    vulkanCoreCalls.contextReset++;
+    auto contextReset = Environment::getInstance().getHwContextReset();
+    if (contextReset == nullptr) {
+        VKLOGW("context: core has no context_reset");
+        return;
+    }
+    VKLOGI("context: calling core context_reset");
+    VkLockOrder::beforeCoreCall("context_reset");
+    contextReset();
+    VKLOGI("context: core context_reset returned");
+}
+
+bool LibretroDroid::canStepVulkanLocked() {
+    if (!vkContextResetCalled || vulkanHwRender == nullptr) {
+        return false;
+    }
+    if (vulkanHwRender->isDeviceLost()) {
+        if (!vkDeviceLostLogged) {
+            vkDeviceLostLogged = true;
+            VKLOGE("step: device lost, core frames stopped");
+        }
+        return false;
+    }
+    return true;
+}
+
+void LibretroDroid::runVulkanCoreFrame() {
+    if (vulkanHwRender == nullptr || !vulkanHwRender->beginSlot()) {
+        return;
+    }
+    VkLockOrder::beforeCoreCall("retro_run");
+    core->retro_run();
+    vulkanHwRender->endSlot();
+}
+
 void LibretroDroid::destroyVulkanCoreLocked() {
+    VkLockOrder::ScopedCoreLock coreLockMark(true);
     auto contextDestroy = Environment::getInstance().getHwContextDestroy();
     if (vkContextResetCalled && contextDestroy != nullptr) {
+        VkLockOrder::beforeCoreCall("context_destroy");
         contextDestroy();
         vulkanCoreCalls.contextDestroy++;
     }
     vkContextResetCalled = false;
+    Environment::getInstance().setVulkanHwRenderInterface(nullptr);
 
     if (vkCoreGameLoaded) {
         core->retro_unload_game();
@@ -1285,6 +1359,8 @@ void LibretroDroid::destroyVulkanCoreLocked() {
         vkCoreInited = false;
     }
 
+    vulkanHwRender = nullptr;
+
     if (vulkanTeardownHook) {
         std::function<void()> hook = std::move(vulkanTeardownHook);
         vulkanTeardownHook = nullptr;
@@ -1293,15 +1369,17 @@ void LibretroDroid::destroyVulkanCoreLocked() {
 
 #ifndef NDEBUG
     VKLOGI(
-        "teardown: core calls retro_init=%d retro_load_game=%d retro_unload_game=%d retro_deinit=%d context_destroy=%d",
+        "teardown: core calls retro_init=%d retro_load_game=%d context_reset=%d context_destroy=%d "
+        "retro_unload_game=%d retro_deinit=%d",
         vulkanCoreCalls.init,
         vulkanCoreCalls.loadGame,
+        vulkanCoreCalls.contextReset,
+        vulkanCoreCalls.contextDestroy,
         vulkanCoreCalls.unloadGame,
-        vulkanCoreCalls.deinit,
-        vulkanCoreCalls.contextDestroy
+        vulkanCoreCalls.deinit
     );
     if (vulkanCoreCalls.init > 1 || vulkanCoreCalls.loadGame > 1 || vulkanCoreCalls.unloadGame > 1 ||
-        vulkanCoreCalls.deinit > 1 || vulkanCoreCalls.contextDestroy > 1) {
+        vulkanCoreCalls.deinit > 1 || vulkanCoreCalls.contextReset > 1 || vulkanCoreCalls.contextDestroy > 1) {
         VKLOGE("teardown: a core entry point was called more than once in this session");
     }
 #endif

@@ -89,6 +89,9 @@ public:
         return negotiationInterface;
     }
     unsigned getNegotiationMaxVersion() const { return negotiationMaxVersion; }
+    void setVulkanHwRenderInterface(const struct retro_hw_render_interface* hwRenderInterface) {
+        vulkanHwRenderInterface = hwRenderInterface;
+    }
 
     void deinitialize();
 
@@ -184,6 +187,7 @@ private:
     bool requestedVulkan = false;
     const struct retro_hw_render_context_negotiation_interface* negotiationInterface = nullptr;
     unsigned negotiationMaxVersion = 0;
+    const struct retro_hw_render_interface* vulkanHwRenderInterface = nullptr;
     std::unordered_set<std::string> vulkanEnvTrace;
 
     float screenRotation = 0;

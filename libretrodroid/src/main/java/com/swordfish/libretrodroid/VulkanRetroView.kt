@@ -444,6 +444,7 @@ class VulkanRetroView(
     }
 
     private fun renderFrame() {
+        LibretroDroid.vkStepFrame(this)
         when (LibretroDroid.vkRenderClearFrame()) {
             FRAME_PRESENTED, FRAME_SKIPPED -> Unit
             else -> {

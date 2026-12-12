@@ -947,10 +947,734 @@ void VulkanContext::destroyInstance() {
 #endif
 }
 
+bool VulkanContext::createHwRender() {
+    if (hwRenderer) {
+        return true;
+    }
+    if (!deviceAlive) {
+        VKLOGE("vkcontext: HW render interface needs a device");
+        return false;
+    }
+    auto render = std::make_unique<VulkanHwRender>(*this);
+    if (!render->create()) {
+        return false;
+    }
+    hwRenderer = std::move(render);
+    return true;
+}
+
+void VulkanContext::destroyHwRender() {
+    if (hwRenderer) {
+        hwRenderer->destroy();
+        hwRenderer.reset();
+    }
+}
+
 void VulkanContext::destroy() {
     destroyCoreDeviceResources();
+    destroyHwRender();
     destroyDevice();
     destroyInstance();
+}
+
+namespace VkLockOrder {
+
+#ifndef NDEBUG
+namespace {
+
+thread_local uint32_t heldLocks = 0;
+std::atomic<uint32_t> violationCount {0};
+
+void report(const char* what, const char* where) {
+    violationCount++;
+    VKLOGE("lock order: %s (%s)", what, where);
+}
+
+}
+
+void acquired(Lock lock) {
+    if (lock == CORE && (heldLocks & (QUEUE | SLOT)) != 0) {
+        report("coreLock taken while holding queueMutex or a slot mutex", "acquire coreLock");
+    }
+    if (lock == QUEUE && (heldLocks & SLOT) != 0) {
+        report("queueMutex taken while holding a slot mutex", "acquire queueMutex");
+    }
+    if (lock == SLOT && (heldLocks & SLOT) != 0) {
+        report("slot mutex taken while holding a slot mutex", "acquire slot mutex");
+    }
+    heldLocks |= lock;
+}
+
+void released(Lock lock) {
+    heldLocks &= ~static_cast<uint32_t>(lock);
+}
+
+void beforeFenceWait(const char* where) {
+    if ((heldLocks & SLOT) != 0) {
+        report("vkWaitForFences while holding a slot mutex", where);
+    }
+}
+
+void beforeCoreCall(const char* where) {
+    if ((heldLocks & QUEUE) != 0) {
+        report("core call while holding queueMutex", where);
+    }
+}
+
+uint32_t violations() {
+    return violationCount.load();
+}
+#else
+void acquired(Lock) {}
+void released(Lock) {}
+void beforeFenceWait(const char*) {}
+void beforeCoreCall(const char*) {}
+uint32_t violations() { return 0; }
+#endif
+
+}
+
+namespace {
+
+const uint64_t HW_FENCE_WAIT_STEP_NS = 2000000000ull;
+const uint64_t HW_FENCE_WAIT_LIMIT_NS = 10000000000ull;
+const uint64_t HW_PERIODIC_LOG_SLOTS = 600;
+
+unsigned long long asULL(uint64_t value) {
+    return static_cast<unsigned long long>(value);
+}
+
+class CheckedLock {
+public:
+    CheckedLock(std::mutex& mutex, VkLockOrder::Lock lock) : mutex(mutex), lock(lock) {
+        VkLockOrder::acquired(lock);
+        mutex.lock();
+    }
+    ~CheckedLock() {
+        mutex.unlock();
+        VkLockOrder::released(lock);
+    }
+    CheckedLock(const CheckedLock&) = delete;
+    CheckedLock& operator=(const CheckedLock&) = delete;
+
+private:
+    std::mutex& mutex;
+    VkLockOrder::Lock lock;
+};
+
+}
+
+VulkanHwRender::VulkanHwRender(VulkanContext& context) : context(context) {}
+
+VulkanHwRender::~VulkanHwRender() {
+    destroy();
+}
+
+bool VulkanHwRender::create() {
+    const VkDeviceFns& dev = context.device();
+    for (uint32_t i = 0; i < SLOT_COUNT; i++) {
+        Slot& slot = slots[i];
+
+        VkFenceCreateInfo fenceInfo {};
+        fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+        fenceInfo.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+        VkResult result = dev.vkCreateFence(dev.device, &fenceInfo, nullptr, &slot.fence);
+        if (result != VK_SUCCESS) {
+            VKLOGE("hwrender: vkCreateFence(slot %u) failed: %d", i, result);
+            slot.fence = VK_NULL_HANDLE;
+            destroy();
+            return false;
+        }
+
+        VkCommandPoolCreateInfo poolInfo {};
+        poolInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+        poolInfo.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
+        poolInfo.queueFamilyIndex = context.queueFamilyIndex();
+        result = dev.vkCreateCommandPool(dev.device, &poolInfo, nullptr, &slot.commandPool);
+        if (result != VK_SUCCESS) {
+            VKLOGE("hwrender: vkCreateCommandPool(slot %u) failed: %d", i, result);
+            slot.commandPool = VK_NULL_HANDLE;
+            destroy();
+            return false;
+        }
+
+        VkCommandBufferAllocateInfo allocateInfo {};
+        allocateInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        allocateInfo.commandPool = slot.commandPool;
+        allocateInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        allocateInfo.commandBufferCount = 1;
+        result = dev.vkAllocateCommandBuffers(dev.device, &allocateInfo, &slot.commandBuffer);
+        if (result != VK_SUCCESS) {
+            VKLOGE("hwrender: vkAllocateCommandBuffers(slot %u) failed: %d", i, result);
+            slot.commandBuffer = VK_NULL_HANDLE;
+            destroy();
+            return false;
+        }
+        slot.submitted = false;
+        slot.fenceResets = 0;
+        slot.fenceSubmits = 0;
+    }
+
+    iface = {};
+    iface.interface_type = RETRO_HW_RENDER_INTERFACE_VULKAN;
+    iface.interface_version = RETRO_HW_RENDER_INTERFACE_VULKAN_VERSION;
+    iface.handle = this;
+    iface.instance = context.instance().instance;
+    iface.gpu = context.physicalDevice();
+    iface.device = dev.device;
+    iface.get_device_proc_addr = context.instance().vkGetDeviceProcAddr;
+    iface.get_instance_proc_addr = VkLoader::globalFns()->vkGetInstanceProcAddr;
+    iface.queue = context.queue();
+    iface.queue_index = context.queueFamilyIndex();
+    iface.set_image = &VulkanHwRender::setImage;
+    iface.get_sync_index = &VulkanHwRender::getSyncIndex;
+    iface.get_sync_index_mask = &VulkanHwRender::getSyncIndexMask;
+    iface.set_command_buffers = &VulkanHwRender::setCommandBuffers;
+    iface.wait_sync_index = &VulkanHwRender::waitSyncIndex;
+    iface.lock_queue = &VulkanHwRender::lockQueue;
+    iface.unlock_queue = &VulkanHwRender::unlockQueue;
+    iface.set_signal_semaphore = &VulkanHwRender::setSignalSemaphore;
+
+    currentSlot.store(SLOT_COUNT - 1, std::memory_order_release);
+    deviceLost.store(false, std::memory_order_release);
+    created.store(true, std::memory_order_release);
+    VKLOGI(
+        "hwrender: interface version %u, %u frame slots (mask 0x%x), queue family %u",
+        iface.interface_version,
+        SLOT_COUNT,
+        (1u << SLOT_COUNT) - 1,
+        iface.queue_index
+    );
+    return true;
+}
+
+void VulkanHwRender::destroy() {
+    bool hasObjects = false;
+    for (const Slot& slot : slots) {
+        hasObjects = hasObjects || slot.fence != VK_NULL_HANDLE || slot.commandPool != VK_NULL_HANDLE;
+    }
+    bool wasCreated = created.exchange(false, std::memory_order_acq_rel);
+    if (!hasObjects) {
+        return;
+    }
+    const VkDeviceFns& dev = context.device();
+    for (uint32_t i = 0; i < SLOT_COUNT; i++) {
+        Slot& slot = slots[i];
+        bool submitted;
+        {
+            CheckedLock slotLock(slot.mutex, VkLockOrder::SLOT);
+            submitted = slot.submitted;
+        }
+        if (submitted && slot.fence != VK_NULL_HANDLE && !isDeviceLost()) {
+            waitFence(slot.fence, "teardown");
+        }
+    }
+    for (uint32_t i = 0; i < SLOT_COUNT; i++) {
+        Slot& slot = slots[i];
+        if (slot.commandPool != VK_NULL_HANDLE) {
+            dev.vkDestroyCommandPool(dev.device, slot.commandPool, nullptr);
+        }
+        if (slot.fence != VK_NULL_HANDLE) {
+            dev.vkDestroyFence(dev.device, slot.fence, nullptr);
+        }
+    }
+    if (wasCreated) {
+        {
+            std::lock_guard<std::mutex> lock(stateMutex);
+            counters.commandBuffersDropped += pendingCommandBuffers.size() + batchCommandBuffers.size();
+        }
+        logCounters("teardown");
+    }
+    for (Slot& slot : slots) {
+        slot.fence = VK_NULL_HANDLE;
+        slot.commandPool = VK_NULL_HANDLE;
+        slot.commandBuffer = VK_NULL_HANDLE;
+        slot.submitted = false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(stateMutex);
+        imageSet = false;
+        pendingSemaphores.clear();
+        commandBuffersSet = false;
+        pendingCommandBuffers.clear();
+        signalSemaphoreSet = false;
+        pendingSignalSemaphore = VK_NULL_HANDLE;
+        clearBatchLocked();
+    }
+    VKLOGI("hwrender: frame slots destroyed");
+}
+
+bool VulkanHwRender::waitFence(VkFence fence, const char* where) {
+    VkLockOrder::beforeFenceWait(where);
+    const VkDeviceFns& dev = context.device();
+    uint64_t waitedNs = 0;
+    while (true) {
+        VkResult result = dev.vkWaitForFences(dev.device, 1, &fence, VK_TRUE, HW_FENCE_WAIT_STEP_NS);
+        if (result == VK_SUCCESS) {
+            return true;
+        }
+        if (result == VK_ERROR_DEVICE_LOST) {
+            markDeviceLost("LOST (fence wait)");
+            return false;
+        }
+        if (result != VK_TIMEOUT) {
+            VKLOGE("hwrender: %s: vkWaitForFences failed: %d", where, result);
+            markDeviceLost("LOST (fence wait error)");
+            return false;
+        }
+        waitedNs += HW_FENCE_WAIT_STEP_NS;
+        VkResult status = dev.vkGetFenceStatus(dev.device, fence);
+        if (status == VK_SUCCESS) {
+            return true;
+        }
+        if (status == VK_ERROR_DEVICE_LOST) {
+            markDeviceLost("LOST (fence status)");
+            return false;
+        }
+        if (status != VK_NOT_READY) {
+            VKLOGE("hwrender: %s: vkGetFenceStatus failed: %d", where, status);
+            markDeviceLost("LOST (fence status error)");
+            return false;
+        }
+        if (waitedNs >= HW_FENCE_WAIT_LIMIT_NS) {
+            markDeviceLost("TIMEOUT");
+            return false;
+        }
+        VKLOGW("hwrender: %s: fence not signaled after %llu ms, still waiting", where, asULL(waitedNs / 1000000ull));
+    }
+}
+
+void VulkanHwRender::markDeviceLost(const char* reason) {
+    if (!deviceLost.exchange(true, std::memory_order_acq_rel)) {
+        VKLOGE("hwrender: device lost, reason %s", reason);
+    }
+}
+
+void VulkanHwRender::noteCallerThread() {
+    std::thread::id owner = runThread.load(std::memory_order_acquire);
+    if (owner != std::thread::id() && owner != std::this_thread::get_id()) {
+        counters.setCallsOtherThread++;
+    }
+}
+
+void VulkanHwRender::clearBatchLocked() {
+    batchWaitSemaphores.clear();
+    batchWaitStages.clear();
+    batchCommandBuffers.clear();
+    batchSignalSemaphores.clear();
+    batchTransfer = OwnershipTransfer();
+}
+
+bool VulkanHwRender::beginSlot() {
+    if (!created.load(std::memory_order_acquire) || isDeviceLost()) {
+        return false;
+    }
+    uint32_t index = (currentSlot.load(std::memory_order_acquire) + 1) % SLOT_COUNT;
+    Slot& slot = slots[index];
+    bool submitted;
+    VkFence fence;
+    {
+        CheckedLock slotLock(slot.mutex, VkLockOrder::SLOT);
+        submitted = slot.submitted;
+        fence = slot.fence;
+    }
+    if (submitted && !waitFence(fence, "beginSlot")) {
+        return false;
+    }
+    const VkDeviceFns& dev = context.device();
+    VkResult result = dev.vkResetCommandPool(dev.device, slot.commandPool, 0);
+    if (result != VK_SUCCESS) {
+        VKLOGE("hwrender: vkResetCommandPool(slot %u) failed: %d", index, result);
+        markDeviceLost(result == VK_ERROR_DEVICE_LOST ? "LOST (command pool reset)" : "command pool reset error");
+        return false;
+    }
+    runThread.store(std::this_thread::get_id(), std::memory_order_release);
+    currentSlot.store(index, std::memory_order_release);
+    counters.slotsBegun++;
+    return true;
+}
+
+bool VulkanHwRender::recordOwnershipTransfer(Slot& slot, const OwnershipTransfer& transfer) {
+    const VkDeviceFns& dev = context.device();
+    VkCommandBufferBeginInfo beginInfo {};
+    beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    VkResult result = dev.vkBeginCommandBuffer(slot.commandBuffer, &beginInfo);
+    if (result != VK_SUCCESS) {
+        VKLOGE("hwrender: vkBeginCommandBuffer failed: %d", result);
+        return false;
+    }
+
+    VkImageMemoryBarrier acquire {};
+    acquire.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    acquire.srcAccessMask = 0;
+    acquire.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    acquire.oldLayout = transfer.layout;
+    acquire.newLayout = transfer.layout;
+    acquire.srcQueueFamilyIndex = transfer.srcFamily;
+    acquire.dstQueueFamilyIndex = context.queueFamilyIndex();
+    acquire.image = transfer.image;
+    acquire.subresourceRange = transfer.range;
+    dev.vkCmdPipelineBarrier(
+        slot.commandBuffer,
+        VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+        VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+        0,
+        0, nullptr,
+        0, nullptr,
+        1, &acquire
+    );
+
+    VkImageMemoryBarrier release = acquire;
+    release.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    release.dstAccessMask = 0;
+    release.srcQueueFamilyIndex = context.queueFamilyIndex();
+    release.dstQueueFamilyIndex = transfer.srcFamily;
+    dev.vkCmdPipelineBarrier(
+        slot.commandBuffer,
+        VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+        VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+        0,
+        0, nullptr,
+        0, nullptr,
+        1, &release
+    );
+
+    result = dev.vkEndCommandBuffer(slot.commandBuffer);
+    if (result != VK_SUCCESS) {
+        VKLOGE("hwrender: vkEndCommandBuffer failed: %d", result);
+        return false;
+    }
+    return true;
+}
+
+void VulkanHwRender::endSlot() {
+    if (!created.load(std::memory_order_acquire)) {
+        return;
+    }
+    uint32_t index = currentSlot.load(std::memory_order_acquire);
+    Slot& slot = slots[index];
+
+    std::vector<VkSemaphore> waits;
+    std::vector<VkPipelineStageFlags> waitStages;
+    std::vector<VkCommandBuffer> commandBuffers;
+    std::vector<VkSemaphore> signals;
+    OwnershipTransfer transfer;
+    {
+        std::lock_guard<std::mutex> lock(stateMutex);
+        waits.swap(batchWaitSemaphores);
+        waitStages.swap(batchWaitStages);
+        commandBuffers.swap(batchCommandBuffers);
+        signals.swap(batchSignalSemaphores);
+        transfer = batchTransfer;
+        clearBatchLocked();
+    }
+
+    if (isDeviceLost()) {
+        counters.commandBuffersDropped += commandBuffers.size();
+        return;
+    }
+
+    size_t coreCommandBufferCount = commandBuffers.size();
+    bool transferRecorded = false;
+    if (transfer.needed) {
+        transferRecorded = recordOwnershipTransfer(slot, transfer);
+        if (transferRecorded) {
+            commandBuffers.push_back(slot.commandBuffer);
+        } else {
+            VKLOGE("hwrender: ownership transfer not recorded, frame submitted without it");
+        }
+    }
+
+    VkSubmitInfo submitInfo {};
+    submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    submitInfo.waitSemaphoreCount = static_cast<uint32_t>(waits.size());
+    submitInfo.pWaitSemaphores = waits.empty() ? nullptr : waits.data();
+    submitInfo.pWaitDstStageMask = waitStages.empty() ? nullptr : waitStages.data();
+    submitInfo.commandBufferCount = static_cast<uint32_t>(commandBuffers.size());
+    submitInfo.pCommandBuffers = commandBuffers.empty() ? nullptr : commandBuffers.data();
+    submitInfo.signalSemaphoreCount = static_cast<uint32_t>(signals.size());
+    submitInfo.pSignalSemaphores = signals.empty() ? nullptr : signals.data();
+
+    const VkDeviceFns& dev = context.device();
+    VkResult result;
+    {
+        CheckedLock queueLock(context.queueMutex(), VkLockOrder::QUEUE);
+        CheckedLock slotLock(slot.mutex, VkLockOrder::SLOT);
+        result = dev.vkResetFences(dev.device, 1, &slot.fence);
+        if (result != VK_SUCCESS) {
+            slot.submitted = false;
+        } else {
+            slot.fenceResets++;
+            result = dev.vkQueueSubmit(context.queue(), 1, &submitInfo, slot.fence);
+            slot.submitted = result == VK_SUCCESS;
+            if (slot.submitted) {
+                slot.fenceSubmits++;
+            }
+        }
+    }
+    if (result != VK_SUCCESS) {
+        VKLOGE("hwrender: slot %u fence reset or submit failed: %d", index, result);
+        counters.commandBuffersDropped += coreCommandBufferCount;
+        markDeviceLost(result == VK_ERROR_DEVICE_LOST ? "LOST (submit)" : "submit error");
+        return;
+    }
+
+    counters.submits++;
+    counters.semaphoresWaited += waits.size();
+    counters.commandBuffersSubmitted += coreCommandBufferCount;
+    counters.signalSemaphoresSignaled += signals.size();
+    if (transferRecorded) {
+        counters.ownershipAcquires++;
+        counters.ownershipReleases++;
+    }
+#ifndef NDEBUG
+    if (counters.submits.load() % HW_PERIODIC_LOG_SLOTS == 0) {
+        logCounters("periodic");
+    }
+#endif
+}
+
+void VulkanHwRender::onVideoRefresh(bool valid, bool softwareFrame) {
+    std::lock_guard<std::mutex> lock(stateMutex);
+    bool usedCommandBuffers = commandBuffersSet;
+    if (commandBuffersSet) {
+        batchCommandBuffers.insert(batchCommandBuffers.end(), pendingCommandBuffers.begin(), pendingCommandBuffers.end());
+        pendingCommandBuffers.clear();
+        commandBuffersSet = false;
+    }
+
+    if (softwareFrame) {
+        counters.softwareFrames++;
+        if (!loggedSoftwareFrame) {
+            loggedSoftwareFrame = true;
+            VKLOGW("hwrender: core sent a software frame in Vulkan mode, treated as a dupe");
+        }
+    }
+    bool validFrame = valid && !softwareFrame;
+    if (validFrame) {
+        counters.validFrames++;
+        if (!imageSet && !loggedValidWithoutImage) {
+            loggedValidWithoutImage = true;
+            VKLOGW("hwrender: valid frame without set_image");
+        }
+    } else {
+        counters.dupeFrames++;
+    }
+
+    if (!pendingSemaphores.empty()) {
+        if (validFrame && imageSet && !usedCommandBuffers) {
+            for (VkSemaphore semaphore : pendingSemaphores) {
+                batchWaitSemaphores.push_back(semaphore);
+                batchWaitStages.push_back(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+            }
+            uint32_t ourFamily = context.queueFamilyIndex();
+            if (imageSrcFamily != VK_QUEUE_FAMILY_IGNORED && imageSrcFamily != ourFamily) {
+                batchTransfer.needed = true;
+                batchTransfer.image = image.create_info.image;
+                batchTransfer.layout = image.image_layout;
+                batchTransfer.range = image.create_info.subresourceRange;
+                batchTransfer.srcFamily = imageSrcFamily;
+            }
+        } else {
+            counters.semaphoresSkipped += pendingSemaphores.size();
+        }
+        pendingSemaphores.clear();
+    }
+
+    if (signalSemaphoreSet) {
+        if (pendingSignalSemaphore != VK_NULL_HANDLE) {
+            batchSignalSemaphores.push_back(pendingSignalSemaphore);
+        }
+        pendingSignalSemaphore = VK_NULL_HANDLE;
+        signalSemaphoreSet = false;
+    }
+}
+
+void VulkanHwRender::setImage(
+    void* handle,
+    const struct retro_vulkan_image* newImage,
+    uint32_t numSemaphores,
+    const VkSemaphore* semaphores,
+    uint32_t srcQueueFamily
+) {
+    auto* self = static_cast<VulkanHwRender*>(handle);
+    if (self == nullptr) {
+        return;
+    }
+    self->noteCallerThread();
+    std::lock_guard<std::mutex> lock(self->stateMutex);
+    self->counters.setImageCalls++;
+    if (newImage != nullptr) {
+        self->image = *newImage;
+        self->image.create_info.pNext = nullptr;
+        self->imageSet = true;
+    } else {
+        self->imageSet = false;
+    }
+    self->imageSrcFamily = srcQueueFamily;
+    self->counters.semaphoresSkipped += self->pendingSemaphores.size();
+    self->pendingSemaphores.clear();
+    if (semaphores != nullptr && numSemaphores > 0) {
+        self->pendingSemaphores.assign(semaphores, semaphores + numSemaphores);
+        self->counters.semaphoresReceived += numSemaphores;
+    }
+}
+
+uint32_t VulkanHwRender::getSyncIndex(void* handle) {
+    auto* self = static_cast<VulkanHwRender*>(handle);
+    if (self == nullptr) {
+        return 0;
+    }
+    return self->currentSlot.load(std::memory_order_acquire);
+}
+
+uint32_t VulkanHwRender::getSyncIndexMask(void* handle) {
+    return (1u << SLOT_COUNT) - 1;
+}
+
+void VulkanHwRender::setCommandBuffers(void* handle, uint32_t numCommandBuffers, const VkCommandBuffer* commandBuffers) {
+    auto* self = static_cast<VulkanHwRender*>(handle);
+    if (self == nullptr) {
+        return;
+    }
+    self->noteCallerThread();
+    std::lock_guard<std::mutex> lock(self->stateMutex);
+    if (commandBuffers != nullptr && numCommandBuffers > 0) {
+        self->pendingCommandBuffers.insert(
+            self->pendingCommandBuffers.end(),
+            commandBuffers,
+            commandBuffers + numCommandBuffers
+        );
+        self->counters.commandBuffersReceived += numCommandBuffers;
+    }
+    self->commandBuffersSet = true;
+}
+
+void VulkanHwRender::waitSyncIndex(void* handle) {
+    auto* self = static_cast<VulkanHwRender*>(handle);
+    if (self == nullptr) {
+        return;
+    }
+    self->counters.waitSyncIndexCalls++;
+    std::thread::id owner = self->runThread.load(std::memory_order_acquire);
+    if (owner != std::thread::id() && owner != std::this_thread::get_id()) {
+        self->counters.waitSyncIndexOtherThread++;
+    }
+    if (!self->created.load(std::memory_order_acquire) || self->isDeviceLost()) {
+        return;
+    }
+    Slot& slot = self->slots[self->currentSlot.load(std::memory_order_acquire)];
+    bool submitted;
+    VkFence fence;
+    {
+        CheckedLock slotLock(slot.mutex, VkLockOrder::SLOT);
+        submitted = slot.submitted;
+        fence = slot.fence;
+    }
+    if (submitted) {
+        self->waitFence(fence, "wait_sync_index");
+    }
+}
+
+void VulkanHwRender::lockQueue(void* handle) {
+    auto* self = static_cast<VulkanHwRender*>(handle);
+    if (self == nullptr) {
+        return;
+    }
+    VkLockOrder::acquired(VkLockOrder::QUEUE);
+    self->context.queueMutex().lock();
+    self->counters.lockQueueCalls++;
+}
+
+void VulkanHwRender::unlockQueue(void* handle) {
+    auto* self = static_cast<VulkanHwRender*>(handle);
+    if (self == nullptr) {
+        return;
+    }
+    self->counters.unlockQueueCalls++;
+    self->context.queueMutex().unlock();
+    VkLockOrder::released(VkLockOrder::QUEUE);
+}
+
+void VulkanHwRender::setSignalSemaphore(void* handle, VkSemaphore semaphore) {
+    auto* self = static_cast<VulkanHwRender*>(handle);
+    if (self == nullptr) {
+        return;
+    }
+    self->noteCallerThread();
+    std::lock_guard<std::mutex> lock(self->stateMutex);
+    self->pendingSignalSemaphore = semaphore;
+    self->signalSemaphoreSet = true;
+    if (semaphore != VK_NULL_HANDLE) {
+        self->counters.signalSemaphoresReceived++;
+    }
+}
+
+void VulkanHwRender::logCounters(const char* when) {
+    uint64_t pendingSemaphoreCount;
+    uint64_t pendingCommandBufferCount;
+    {
+        std::lock_guard<std::mutex> lock(stateMutex);
+        pendingSemaphoreCount = pendingSemaphores.size() + batchWaitSemaphores.size();
+        pendingCommandBufferCount = pendingCommandBuffers.size() + batchCommandBuffers.size();
+    }
+    uint64_t semReceived = counters.semaphoresReceived.load();
+    uint64_t semWaited = counters.semaphoresWaited.load();
+    uint64_t semSkipped = counters.semaphoresSkipped.load();
+    uint64_t cmdReceived = counters.commandBuffersReceived.load();
+    uint64_t cmdSubmitted = counters.commandBuffersSubmitted.load();
+    uint64_t cmdDropped = counters.commandBuffersDropped.load();
+    uint64_t sigReceived = counters.signalSemaphoresReceived.load();
+    uint64_t sigSignaled = counters.signalSemaphoresSignaled.load();
+    uint64_t acquires = counters.ownershipAcquires.load();
+    uint64_t releases = counters.ownershipReleases.load();
+    uint64_t locks = counters.lockQueueCalls.load();
+    uint64_t unlocks = counters.unlockQueueCalls.load();
+    bool i1 = semReceived == semWaited + semSkipped + pendingSemaphoreCount;
+    bool i2 = cmdReceived == cmdSubmitted + cmdDropped + pendingCommandBufferCount;
+    bool i4 = acquires == releases;
+    bool i6 = locks == unlocks;
+    bool i9 = true;
+    for (const Slot& slot : slots) {
+        i9 = i9 && slot.fenceResets == slot.fenceSubmits;
+    }
+
+    VKLOGI(
+        "hwrender %s: slots %llu, submits %llu, set_image %llu, frames valid %llu dupe %llu software %llu, "
+        "wait_sync_index %llu (other thread %llu), set calls from another thread %llu",
+        when,
+        asULL(counters.slotsBegun.load()),
+        asULL(counters.submits.load()),
+        asULL(counters.setImageCalls.load()),
+        asULL(counters.validFrames.load()),
+        asULL(counters.dupeFrames.load()),
+        asULL(counters.softwareFrames.load()),
+        asULL(counters.waitSyncIndexCalls.load()),
+        asULL(counters.waitSyncIndexOtherThread.load()),
+        asULL(counters.setCallsOtherThread.load())
+    );
+    VKLOGI(
+        "hwrender %s: I1 semaphores received %llu waited %llu skipped %llu pending %llu %s; "
+        "I2 command buffers received %llu submitted %llu dropped %llu pending %llu %s; "
+        "I3 signal semaphores received %llu signaled %llu",
+        when,
+        asULL(semReceived), asULL(semWaited), asULL(semSkipped), asULL(pendingSemaphoreCount), i1 ? "OK" : "MISMATCH",
+        asULL(cmdReceived), asULL(cmdSubmitted), asULL(cmdDropped), asULL(pendingCommandBufferCount), i2 ? "OK" : "MISMATCH",
+        asULL(sigReceived), asULL(sigSignaled)
+    );
+    VKLOGI(
+        "hwrender %s: I4 ownership acquires %llu releases %llu %s; I6 lock_queue %llu unlock_queue %llu %s; "
+        "I9 fence resets/submits slot0 %llu/%llu slot1 %llu/%llu %s; lock-order violations %u; device lost %s",
+        when,
+        asULL(acquires), asULL(releases), i4 ? "OK" : "MISMATCH",
+        asULL(locks), asULL(unlocks), i6 ? "OK" : "MISMATCH",
+        asULL(slots[0].fenceResets), asULL(slots[0].fenceSubmits),
+        asULL(slots[1].fenceResets), asULL(slots[1].fenceSubmits),
+        i9 ? "OK" : "MISMATCH",
+        VkLockOrder::violations(),
+        yesNo(isDeviceLost())
+    );
 }
 
 }

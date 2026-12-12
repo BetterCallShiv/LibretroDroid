@@ -300,5 +300,6 @@ public class LibretroDroid {
     public static native boolean vkWindowChanged(int width, int height);
     public static native void vkDetachWindow();
     public static native int vkRenderClearFrame();
+    public static native boolean vkStepFrame(VulkanRetroView retroView);
     public static native void vkReleaseContext();
 }

@@ -62,6 +62,7 @@ void Environment::setGraphicsApi(GraphicsApi api) {
     requestedVulkan = false;
     negotiationInterface = nullptr;
     negotiationMaxVersion = 0;
+    vulkanHwRenderInterface = nullptr;
     vulkanEnvTrace.clear();
     if (api == GraphicsApi::VULKAN) {
         libretrodroid::VulkanProbeDebugHooks hooks = libretrodroid::VkProbe::debugHooks();
@@ -570,8 +571,16 @@ bool Environment::handle_callback_environment(unsigned cmd, void *data) {
 
         case RETRO_ENVIRONMENT_GET_HW_RENDER_INTERFACE:
             if (graphicsApi == GraphicsApi::VULKAN) {
-                traceVulkanEnv("GET_HW_RENDER_INTERFACE -> false (no context yet)");
-                return false;
+                if (vulkanHwRenderInterface == nullptr || data == nullptr) {
+                    traceVulkanEnv("GET_HW_RENDER_INTERFACE -> false (no context yet)");
+                    return false;
+                }
+                *static_cast<const struct retro_hw_render_interface**>(data) = vulkanHwRenderInterface;
+                traceVulkanEnv(
+                    "GET_HW_RENDER_INTERFACE -> VULKAN interface version %u",
+                    vulkanHwRenderInterface->interface_version
+                );
+                return true;
             }
             LOGD("callback environment has been called: %u", cmd);
             return false;

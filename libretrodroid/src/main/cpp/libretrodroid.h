@@ -52,6 +52,8 @@
 
 namespace libretrodroid {
 
+class VulkanHwRender;
+
 class LibretroDroid {
 public:
     static LibretroDroid& getInstance()
@@ -114,6 +116,7 @@ public:
     void vkRestoreSaveMemory(std::vector<int8_t>* sram, std::vector<int8_t>* rtc);
     int takeVulkanLoadError();
     void setVulkanTeardownHook(std::function<void()> hook);
+    void vkContextReset(VulkanHwRender* hwRender);
 
     void onKeyEvent(unsigned int port, int action, int keyCode);
     void onMotionEvent(unsigned int port, unsigned int source, float xAxis, float yAxis);
@@ -186,6 +189,8 @@ private:
     void refreshAspectRatioLocked();
     void finishVulkanGameLoad(bool loaded);
     void destroyVulkanCoreLocked();
+    bool canStepVulkanLocked();
+    void runVulkanCoreFrame();
 
 protected:
     static void callback_hw_video_refresh(const void *data, unsigned width, unsigned height, size_t pitch);
@@ -213,6 +218,7 @@ private:
         int loadGame = 0;
         int unloadGame = 0;
         int deinit = 0;
+        int contextReset = 0;
         int contextDestroy = 0;
     };
 
@@ -224,6 +230,8 @@ private:
     int vulkanLoadError = 0;
     VulkanCoreCallCounts vulkanCoreCalls {};
     std::function<void()> vulkanTeardownHook;
+    VulkanHwRender* vulkanHwRender = nullptr;
+    bool vkDeviceLostLogged = false;
 
     ShaderManager::Config fragmentShaderConfig = ShaderManager::Config {
         ShaderManager::Type::SHADER_DEFAULT, { }
