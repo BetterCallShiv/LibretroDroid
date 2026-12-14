@@ -894,6 +894,7 @@ void RetroAchievementsManager::initMemory(uint32_t consoleId) {
         info->size = instance.getCoreMemorySize(id);
     };
 
+    m_memory_map_revision = Environment::getInstance().getMemoryMapRevision();
     const struct retro_memory_map* mmap = Environment::getInstance().getMemoryMap();
     int res = rc_libretro_memory_init(&m_memory_regions, mmap, get_core_memory, consoleId);
     LOGI("RetroAchievements rc_libretro_memory_init: res=%d, regions=%u, total_size=%zu",
@@ -1029,7 +1030,11 @@ void RetroAchievementsManager::loadGame(uint32_t consoleId, const std::string& h
 }
 
 void RetroAchievementsManager::ensureMemoryInitialized() {
-    if (m_memory_initialized || m_console_id == 0 || !LibretroDroid::getInstance().isGameLoaded()) {
+    if (m_console_id == 0 || !LibretroDroid::getInstance().isGameLoaded()) {
+        return;
+    }
+    if (m_memory_initialized &&
+        m_memory_map_revision == Environment::getInstance().getMemoryMapRevision()) {
         return;
     }
     initMemory(m_console_id);

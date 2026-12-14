@@ -19,12 +19,14 @@
 
 #include <EGL/egl.h>
 
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
 #include <unordered_set>
 #include <mutex>
 #include <optional>
+#include <chrono>
 
 #include "libretrodroid.h"
 #include "log.h"
@@ -45,6 +47,11 @@
 #include "retroachievements.h"
 #include "sevenzip.h"
 #include "utils/jnistring.h"
+#include "vulkan/vkprobe.h"
+#include "vulkan/vkcontext.h"
+#include "vulkan/vkpresenter.h"
+
+#include <android/native_window_jni.h>
 
 namespace libretrodroid {
 
@@ -52,6 +59,152 @@ extern "C" {
 #include "utils/utils.h"
 #include "../../libretro-common/include/libretro.h"
 #include "utils/libretrodroidexception.h"
+}
+
+namespace {
+
+std::mutex vulkanViewMutex;
+std::unique_ptr<VulkanContext> vulkanViewContext;
+std::unique_ptr<VulkanPresenter> vulkanViewPresenter;
+std::atomic<bool> vulkanWindowGone {false};
+std::atomic<bool> vulkanLowLatency {false};
+
+std::unique_ptr<std::vector<int8_t>> optionalBytesFromJava(JNIEnv* env, jbyteArray array) {
+    if (array == nullptr) {
+        return nullptr;
+    }
+    jsize size = env->GetArrayLength(array);
+    auto bytes = std::make_unique<std::vector<int8_t>>(static_cast<size_t>(size));
+    if (size > 0) {
+        env->GetByteArrayRegion(array, 0, size, reinterpret_cast<jbyte*>(bytes->data()));
+    }
+    return bytes;
+}
+
+void vulkanLoadAndRestore(
+    JNIEnv* env,
+    const char* name,
+    jbyteArray sram,
+    jbyteArray rtc,
+    const std::function<void()>& load
+) {
+    try {
+        auto sramBytes = optionalBytesFromJava(env, sram);
+        auto rtcBytes = optionalBytesFromJava(env, rtc);
+        load();
+        LibretroDroid::getInstance().vkRestoreSaveMemory(sramBytes.get(), rtcBytes.get());
+    } catch (std::exception& exception) {
+        LOGE("Error in %s: %s", name, exception.what());
+        int errorCode = LibretroDroid::getInstance().takeVulkanLoadError();
+        JavaUtils::throwRetroException(env, errorCode != 0 ? errorCode : ERROR_LOAD_GAME);
+    }
+}
+
+const jint VK_ATTACH_OK = 0;
+const jint VK_ATTACH_CONTEXT_FAILED = 2;
+const jint VK_ATTACH_LOST = 3;
+
+const jint VK_WINDOW_NOT_READY = 0;
+const jint VK_WINDOW_READY = 1;
+const jint VK_WINDOW_INIT_FAILED = 2;
+const jint VK_WINDOW_LOST = 3;
+
+const jint VK_STEP_LOST = 4;
+const jint VK_STEP_BOOT_TIMEOUT = 5;
+
+enum class VulkanFailure {
+    NONE,
+    INIT,
+    LOST
+};
+
+VulkanFailure vulkanFailureLocked(const char* surfaceReason) {
+    VulkanHwRender* hwRender = vulkanViewContext ? vulkanViewContext->hwRender() : nullptr;
+    if (hwRender != nullptr && hwRender->isSessionFailed()) {
+        return VulkanFailure::LOST;
+    }
+    if (surfaceReason == nullptr && !(vulkanViewPresenter && vulkanViewPresenter->isFatal())) {
+        return VulkanFailure::NONE;
+    }
+    if (hwRender != nullptr && hwRender->hasRunFrames()) {
+        hwRender->markSessionFailed(surfaceReason != nullptr ? surfaceReason : "SURFACE (presenter failure)");
+        return VulkanFailure::LOST;
+    }
+    return VulkanFailure::INIT;
+}
+
+void releaseVulkanView() {
+    if (vulkanViewContext) {
+        vulkanViewContext->destroyCoreDeviceResources();
+    }
+    if (vulkanViewPresenter) {
+        vulkanViewPresenter->destroy();
+        vulkanViewPresenter.reset();
+    }
+    if (vulkanViewContext) {
+        vulkanViewContext->destroy();
+        vulkanViewContext.reset();
+    }
+}
+
+jint attachFailureLocked() {
+    return vulkanFailureLocked("SURFACE (attach failed)") == VulkanFailure::LOST ? VK_ATTACH_LOST : VK_ATTACH_CONTEXT_FAILED;
+}
+
+jint attachFailure() {
+    std::lock_guard<std::mutex> lock(vulkanViewMutex);
+    return attachFailureLocked();
+}
+
+jint attachVulkanWindow(JNIEnv* env, jobject surface, VulkanHwRender*& hwRender) {
+    std::lock_guard<std::mutex> lock(vulkanViewMutex);
+    if (vulkanFailureLocked(nullptr) == VulkanFailure::LOST) {
+        LOGE("vkAttachWindow: session already failed, window not attached");
+        return VK_ATTACH_LOST;
+    }
+    if (surface == nullptr) {
+        LOGE("vkAttachWindow: null surface");
+        return attachFailureLocked();
+    }
+    ANativeWindow* window = ANativeWindow_fromSurface(env, surface);
+    if (window == nullptr) {
+        LOGE("vkAttachWindow: ANativeWindow_fromSurface returned null");
+        return attachFailureLocked();
+    }
+    if (!vulkanViewContext) {
+        vulkanViewContext = std::make_unique<VulkanContext>();
+    }
+    const Environment& environment = Environment::getInstance();
+    auto negotiation = reinterpret_cast<const struct retro_hw_render_context_negotiation_interface_vulkan*>(
+        environment.getNegotiationInterface()
+    );
+    if (!vulkanViewContext->createInstance(negotiation, environment.getNegotiationMaxVersion())) {
+        ANativeWindow_release(window);
+        return attachFailureLocked();
+    }
+    if (!vulkanViewPresenter) {
+        vulkanViewPresenter = std::make_unique<VulkanPresenter>(*vulkanViewContext);
+    }
+    vulkanViewPresenter->setLowLatency(vulkanLowLatency.load(std::memory_order_acquire));
+    if (!vulkanViewPresenter->attachWindow(window)) {
+        return attachFailureLocked();
+    }
+    if (!vulkanViewContext->isDeviceAlive() && !vulkanViewContext->createDevice(vulkanViewPresenter->surface())) {
+        vulkanViewPresenter->detachWindow();
+        return attachFailureLocked();
+    }
+    if (!vulkanViewContext->createHwRender()) {
+        vulkanViewPresenter->detachWindow();
+        return attachFailureLocked();
+    }
+    if (!vulkanViewPresenter->createDeviceObjects() || !vulkanViewPresenter->checkPresentSupport()) {
+        vulkanViewPresenter->detachWindow();
+        return attachFailureLocked();
+    }
+    hwRender = vulkanViewContext->hwRender();
+    return VK_ATTACH_OK;
+}
+
 }
 
 extern "C" {
@@ -470,7 +623,8 @@ JNIEXPORT void JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_create(
     jboolean enableMicrophone,
     jboolean skipDuplicateFrames,
     jobject immersiveMode,
-    jstring language
+    jstring language,
+    jint graphicsApi
 ) {
     try {
         auto corePath = JniString(env, soFilePath);
@@ -519,7 +673,8 @@ JNIEXPORT void JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_create(
             enableMicrophone,
             skipDuplicateFrames,
             parsedConfig,
-            deviceLanguage.stdString()
+            deviceLanguage.stdString(),
+            graphicsApi == 1 ? GraphicsApi::VULKAN : GraphicsApi::OPENGL
         );
 
     } catch (libretrodroid::LibretroDroidError& exception) {
@@ -527,7 +682,8 @@ JNIEXPORT void JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_create(
         JavaUtils::throwRetroException(env, exception.getErrorCode());
     } catch (std::exception &exception) {
         LOGE("Error in create: %s", exception.what());
-        JavaUtils::throwRetroException(env, ERROR_LOAD_LIBRARY);
+        int errorCode = LibretroDroid::getInstance().takeRejectedCreateError();
+        JavaUtils::throwRetroException(env, errorCode == ERROR_TEARDOWN_PENDING ? errorCode : ERROR_LOAD_LIBRARY);
     }
 }
 
@@ -1166,6 +1322,390 @@ JNIEXPORT jobjectArray JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_ex
     }
     env->DeleteLocalRef(stringClass);
     return result;
+}
+
+JNIEXPORT jobject JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_queryVulkanSupport(
+    JNIEnv* env,
+    jclass obj
+) {
+    try {
+        VulkanSupportInfo info = VkProbe::query();
+
+        jclass infoClass = env->FindClass("com/swordfish/libretrodroid/VulkanSupportInfo");
+        if (infoClass == nullptr) {
+            env->ExceptionClear();
+            LOGE("queryVulkanSupport: VulkanSupportInfo class not found");
+            return nullptr;
+        }
+        jmethodID ctor = env->GetMethodID(
+            infoClass,
+            "<init>",
+            "(ZLjava/lang/String;IIIIJIIILjava/lang/String;ZZZZZZLjava/lang/String;)V"
+        );
+        if (ctor == nullptr) {
+            env->ExceptionClear();
+            env->DeleteLocalRef(infoClass);
+            LOGE("queryVulkanSupport: VulkanSupportInfo constructor not found");
+            return nullptr;
+        }
+
+        jstring failureReason = newJniStringUtf8(env, info.failureReason);
+        jstring deviceName = newJniStringUtf8(env, info.deviceName);
+        jstring flagSources = newJniStringUtf8(env, info.flagSources);
+        jobject result = nullptr;
+        if (failureReason != nullptr && deviceName != nullptr && flagSources != nullptr) {
+            result = env->NewObject(
+                infoClass,
+                ctor,
+                (jboolean) info.available,
+                failureReason,
+                (jint) info.loaderVersion,
+                (jint) info.instanceVersion,
+                (jint) info.deviceApiVersion,
+                (jint) info.effectiveApiVersion,
+                (jlong) info.driverVersion,
+                (jint) info.vendorId,
+                (jint) info.deviceId,
+                (jint) info.deviceType,
+                deviceName,
+                (jboolean) info.swapchain,
+                (jboolean) info.storage16,
+                (jboolean) info.storage8,
+                (jboolean) info.float16Int8,
+                (jboolean) info.timelineSemaphore,
+                (jboolean) info.externalMemoryHost,
+                flagSources
+            );
+        }
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            result = nullptr;
+        }
+        if (failureReason != nullptr) env->DeleteLocalRef(failureReason);
+        if (deviceName != nullptr) env->DeleteLocalRef(deviceName);
+        if (flagSources != nullptr) env->DeleteLocalRef(flagSources);
+        env->DeleteLocalRef(infoClass);
+        return result;
+    } catch (std::exception& exception) {
+        LOGE("Error in queryVulkanSupport: %s", exception.what());
+        return nullptr;
+    } catch (...) {
+        LOGE("Error in queryVulkanSupport");
+        return nullptr;
+    }
+}
+
+JNIEXPORT jstring JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_coreIdentity(
+    JNIEnv* env,
+    jclass obj
+) {
+    try {
+        jstring result = newJniStringUtf8(env, LibretroDroid::getInstance().coreIdentity());
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            return nullptr;
+        }
+        return result;
+    } catch (std::exception& exception) {
+        LOGE("Error in coreIdentity: %s", exception.what());
+        return nullptr;
+    }
+}
+
+JNIEXPORT void JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_vkLoadGameFromPath(
+    JNIEnv* env,
+    jclass obj,
+    jstring gameFilePath,
+    jbyteArray sram,
+    jbyteArray rtc
+) {
+    vulkanLoadAndRestore(env, "vkLoadGameFromPath", sram, rtc, [&]() {
+        auto gamePath = JniString(env, gameFilePath);
+        LibretroDroid::getInstance().loadGameFromPath(gamePath.stdString());
+    });
+}
+
+JNIEXPORT void JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_vkLoadGameFromBytes(
+    JNIEnv* env,
+    jclass obj,
+    jbyteArray gameFileBytes,
+    jbyteArray sram,
+    jbyteArray rtc
+) {
+    vulkanLoadAndRestore(env, "vkLoadGameFromBytes", sram, rtc, [&]() {
+        size_t size = env->GetArrayLength(gameFileBytes);
+        auto* data = new int8_t[size];
+        env->GetByteArrayRegion(
+            gameFileBytes,
+            0,
+            size,
+            reinterpret_cast<int8_t*>(data)
+        );
+        LibretroDroid::getInstance().loadGameFromBytes(data, size);
+    });
+}
+
+JNIEXPORT void JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_vkLoadGameFromVirtualFiles(
+    JNIEnv* env,
+    jclass obj,
+    jobject virtualFileList,
+    jbyteArray sram,
+    jbyteArray rtc
+) {
+    vulkanLoadAndRestore(env, "vkLoadGameFromVirtualFiles", sram, rtc, [&]() {
+        jmethodID getVirtualFileMethodID = env->GetMethodID(
+            env->FindClass("com/swordfish/libretrodroid/DetachedVirtualFile"),
+            "getVirtualPath",
+            "()Ljava/lang/String;"
+        );
+        jmethodID getFileDescriptorMethodID = env->GetMethodID(
+            env->FindClass("com/swordfish/libretrodroid/DetachedVirtualFile"),
+            "getFileDescriptor",
+            "()I"
+        );
+
+        std::vector<VFSFile> virtualFiles;
+
+        JavaUtils::forEachOnJavaIterable(env, virtualFileList, [&](jobject item) {
+            JniString virtualFileName(env, (jstring) env->CallObjectMethod(
+                item,
+                getVirtualFileMethodID
+            ));
+
+            int fileDescriptor = env->CallIntMethod(item, getFileDescriptorMethodID);
+            virtualFiles.emplace_back(VFSFile(virtualFileName.stdString(), fileDescriptor));
+        });
+
+        LibretroDroid::getInstance().loadGameFromVirtualFiles(std::move(virtualFiles));
+    });
+}
+
+JNIEXPORT jint JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_vkAttachWindow(
+    JNIEnv* env,
+    jclass obj,
+    jobject surface
+) {
+    try {
+        LibretroDroid::getInstance().setVulkanTeardownHook([]() {
+            std::lock_guard<std::mutex> lock(vulkanViewMutex);
+            releaseVulkanView();
+        });
+        vulkanWindowGone.store(false, std::memory_order_release);
+        VulkanHwRender* hwRender = nullptr;
+        jint attachResult = attachVulkanWindow(env, surface, hwRender);
+        if (attachResult == VK_ATTACH_OK && hwRender != nullptr) {
+            LibretroDroid::getInstance().vkContextReset(hwRender);
+        }
+        return attachResult;
+    } catch (std::exception& exception) {
+        LOGE("Error in vkAttachWindow: %s", exception.what());
+        return attachFailure();
+    }
+}
+
+JNIEXPORT jint JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_vkStepFrame(
+    JNIEnv* env,
+    jclass obj,
+    jobject retroView
+) {
+    try {
+        auto stepStart = std::chrono::steady_clock::now();
+        runStepWithCallbacks(env, retroView);
+        if (LibretroDroid::getInstance().takeVulkanBootTimeout()) {
+            return VK_STEP_BOOT_TIMEOUT;
+        }
+        uint64_t stepNs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - stepStart
+        ).count());
+        VkVideoFrameParams params;
+        LibretroDroid::getInstance().takeVulkanFrameParams(params);
+        std::lock_guard<std::mutex> lock(vulkanViewMutex);
+        VulkanHwRender* hwRender = vulkanViewContext ? vulkanViewContext->hwRender() : nullptr;
+        if (hwRender == nullptr) {
+            return static_cast<jint>(VulkanPresenter::FrameResult::NO_FRAME);
+        }
+        VulkanHwRender::PresentBatch batch;
+        bool hasBatch = hwRender->takePresentBatch(batch);
+        if (hwRender->isSessionFailed()) {
+            if (hasBatch) {
+                hwRender->submitConsumeOnly(batch);
+            }
+            return VK_STEP_LOST;
+        }
+        if (!hasBatch) {
+            return static_cast<jint>(VulkanPresenter::FrameResult::NO_FRAME);
+        }
+        if (!vulkanViewPresenter) {
+            hwRender->submitConsumeOnly(batch);
+            return static_cast<jint>(VulkanPresenter::FrameResult::PARKED);
+        }
+        if (vulkanWindowGone.load(std::memory_order_acquire) && vulkanViewPresenter->hasWindow()) {
+            VKLOGW("vkStepFrame: window already released by the UI, present skipped, frame consumed");
+            hwRender->submitConsumeOnly(batch);
+            return static_cast<jint>(VulkanPresenter::FrameResult::PARKED);
+        }
+        VulkanPresenter::FrameResult result = vulkanViewPresenter->presentFrame(*hwRender, batch, params, stepNs);
+        if (vulkanFailureLocked(nullptr) == VulkanFailure::LOST) {
+            return VK_STEP_LOST;
+        }
+        return static_cast<jint>(result);
+    } catch (std::exception& exception) {
+        LOGE("Error in vkStepFrame: %s", exception.what());
+        return static_cast<jint>(VulkanPresenter::FrameResult::PARKED);
+    }
+}
+
+JNIEXPORT jint JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_vkWindowChanged(
+    JNIEnv* env,
+    jclass obj,
+    jint width,
+    jint height
+) {
+    try {
+        std::lock_guard<std::mutex> lock(vulkanViewMutex);
+        if (vulkanFailureLocked(nullptr) == VulkanFailure::LOST) {
+            return VK_WINDOW_LOST;
+        }
+        if (!vulkanViewPresenter || !vulkanViewPresenter->hasWindow()) {
+            return VK_WINDOW_NOT_READY;
+        }
+        bool ready = vulkanViewPresenter->setWindowSize(width, height);
+        switch (vulkanFailureLocked(nullptr)) {
+            case VulkanFailure::LOST:
+                return VK_WINDOW_LOST;
+            case VulkanFailure::INIT:
+                return VK_WINDOW_INIT_FAILED;
+            case VulkanFailure::NONE:
+                break;
+        }
+        return ready ? VK_WINDOW_READY : VK_WINDOW_NOT_READY;
+    } catch (std::exception& exception) {
+        LOGE("Error in vkWindowChanged: %s", exception.what());
+        return VK_WINDOW_NOT_READY;
+    }
+}
+
+JNIEXPORT jstring JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_vkFailureReason(
+    JNIEnv* env,
+    jclass obj
+) {
+    try {
+        std::lock_guard<std::mutex> lock(vulkanViewMutex);
+        VulkanHwRender* hwRender = vulkanViewContext ? vulkanViewContext->hwRender() : nullptr;
+        if (hwRender == nullptr || !hwRender->isSessionFailed()) {
+            return nullptr;
+        }
+        return env->NewStringUTF(hwRender->sessionFailureReason());
+    } catch (std::exception& exception) {
+        LOGE("Error in vkFailureReason: %s", exception.what());
+        return nullptr;
+    }
+}
+
+JNIEXPORT void JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_vkDetachWindow(
+    JNIEnv* env,
+    jclass obj
+) {
+    try {
+        std::lock_guard<std::mutex> lock(vulkanViewMutex);
+        if (vulkanViewPresenter) {
+            vulkanViewPresenter->detachWindow();
+        }
+        vulkanWindowGone.store(false, std::memory_order_release);
+    } catch (std::exception& exception) {
+        LOGE("Error in vkDetachWindow: %s", exception.what());
+    }
+}
+
+JNIEXPORT void JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_vkWindowGone(
+    JNIEnv* env,
+    jclass obj
+) {
+    vulkanWindowGone.store(true, std::memory_order_release);
+}
+
+JNIEXPORT void JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_vkTagInput(
+    JNIEnv* env,
+    jclass obj,
+    jlong eventNanos
+) {
+#ifndef NDEBUG
+    try {
+        std::lock_guard<std::mutex> lock(vulkanViewMutex);
+        VulkanHwRender* hwRender = vulkanViewContext ? vulkanViewContext->hwRender() : nullptr;
+        if (hwRender != nullptr) {
+            hwRender->debugTagInput(static_cast<int64_t>(eventNanos));
+        }
+    } catch (std::exception& exception) {
+        LOGE("Error in vkTagInput: %s", exception.what());
+    }
+#else
+    (void) eventNanos;
+#endif
+}
+
+JNIEXPORT void JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_vkSetLowLatency(
+    JNIEnv* env,
+    jclass obj,
+    jboolean enabled
+) {
+    vulkanLowLatency.store(enabled == JNI_TRUE, std::memory_order_release);
+    std::lock_guard<std::mutex> lock(vulkanViewMutex);
+    if (vulkanViewPresenter) {
+        vulkanViewPresenter->setLowLatency(enabled == JNI_TRUE);
+    }
+}
+
+JNIEXPORT jboolean JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_vkMailboxActive(
+    JNIEnv* env,
+    jclass obj
+) {
+    std::lock_guard<std::mutex> lock(vulkanViewMutex);
+    return vulkanViewPresenter && vulkanViewPresenter->isMailbox() ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jlong JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_vkFrameWaitNanos(
+    JNIEnv* env,
+    jclass obj
+) {
+    try {
+        return static_cast<jlong>(LibretroDroid::getInstance().vulkanFrameWaitNanos());
+    } catch (std::exception& exception) {
+        LOGE("Error in vkFrameWaitNanos: %s", exception.what());
+        return 0;
+    }
+}
+
+JNIEXPORT void JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_vkReleaseContext(
+    JNIEnv* env,
+    jclass obj
+) {
+    try {
+        if (!LibretroDroid::getInstance().ownsVulkanSession()) {
+            LOGE("vkReleaseContext: ignored, this thread does not own the Vulkan session");
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(vulkanViewMutex);
+            releaseVulkanView();
+        }
+        LibretroDroid::getInstance().endVulkanSession();
+    } catch (std::exception& exception) {
+        LOGE("Error in vkReleaseContext: %s", exception.what());
+    }
+}
+
+JNIEXPORT jboolean JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_awaitTeardown(
+    JNIEnv* env,
+    jclass obj,
+    jlong timeoutMs
+) {
+    try {
+        return LibretroDroid::getInstance().awaitVulkanTeardown(static_cast<int64_t>(timeoutMs)) ? JNI_TRUE : JNI_FALSE;
+    } catch (std::exception& exception) {
+        LOGE("Error in awaitTeardown: %s", exception.what());
+        return JNI_FALSE;
+    }
 }
 
 }

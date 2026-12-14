@@ -53,6 +53,8 @@ public:
     Core(const std::string& soCorePath);
     ~Core();
 
+    void* findSymbol(const char* symbol) const;
+
 private:
     void open(const std::string& soCorePath);
     void close();

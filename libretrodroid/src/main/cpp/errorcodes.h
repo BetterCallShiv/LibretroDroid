@@ -24,6 +24,10 @@ namespace libretrodroid {
     extern int ERROR_GL_NOT_COMPATIBLE;
     extern int ERROR_SERIALIZATION;
     extern int ERROR_CHEAT;
+    extern int ERROR_VULKAN_INIT;
+    extern int ERROR_GRAPHICS_API_MISMATCH;
+    extern int ERROR_VULKAN_DEVICE_LOST;
+    extern int ERROR_TEARDOWN_PENDING;
     extern int ERROR_GENERIC;
 }
 

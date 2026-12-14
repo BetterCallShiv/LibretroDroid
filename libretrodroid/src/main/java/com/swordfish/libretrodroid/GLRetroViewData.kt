@@ -36,6 +36,7 @@ class GLRetroViewData(context: Context) {
     var overscanCrop: RectF = RectF(0f, 0f, 0f, 0f)
     var rumbleEventsEnabled: Boolean = true
     var preferLowLatencyAudio: Boolean = true
+    var lowLatencyVideo: Boolean = false
     var skipDuplicateFrames: Boolean = false
     var enableMicrophone: Boolean = false
     var immersiveMode: ImmersiveMode? = null

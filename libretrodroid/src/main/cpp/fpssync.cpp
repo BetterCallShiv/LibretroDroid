@@ -86,6 +86,14 @@ unsigned FPSSync::advanceFrames() {
     return frames;
 }
 
+double FPSSync::secondsUntilNextFrame() const {
+    if (useVSync || lastUpdate == MIN_TIME) {
+        return 0.0;
+    }
+    double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - lastUpdate).count();
+    return std::min(frameDuration, std::max(0.0, frameDuration - accumulatedSeconds - elapsed));
+}
+
 FPSSync::FPSSync(double contentRefreshRate, double screenRefreshRate) {
     this->contentRefreshRate = (std::isfinite(contentRefreshRate) && contentRefreshRate > 0.0) ? contentRefreshRate : 60.0;
     this->screenRefreshRate = (std::isfinite(screenRefreshRate) && screenRefreshRate > 0.0) ? screenRefreshRate : 60.0;

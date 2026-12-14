@@ -17,6 +17,8 @@
 
 package com.swordfish.libretrodroid;
 
+import android.view.Surface;
+
 import java.util.List;
 
 public class LibretroDroid {
@@ -100,9 +102,49 @@ public class LibretroDroid {
     public static final int ERROR_GL_NOT_COMPATIBLE = 2;
     public static final int ERROR_SERIALIZATION = 3;
     public static final int ERROR_CHEAT = 4;
+    public static final int ERROR_VULKAN_INIT = 5;
+    public static final int ERROR_GRAPHICS_API_MISMATCH = 6;
+    public static final int ERROR_VULKAN_DEVICE_LOST = 7;
+    public static final int ERROR_TEARDOWN_PENDING = 8;
     public static final int ERROR_GENERIC = -1;
 
+    public static final int GRAPHICS_API_OPENGL = 0;
+    public static final int GRAPHICS_API_VULKAN = 1;
+
     public static native void setDeviceGLESVersion(int majorVersion, int minorVersion);
+
+    public static void create(
+        int GLESVersion,
+        String coreFilePath,
+        String systemDir,
+        String savesDir,
+        Variable[] variables,
+        GLRetroShader shaderConfig,
+        float refreshRate,
+        boolean preferLowLatencyAudio,
+        boolean enableVirtualFileSystem,
+        boolean enableMicrophone,
+        boolean skipDuplicateFrames,
+        ImmersiveMode immersiveMode,
+        String language
+    ) {
+        create(
+            GLESVersion,
+            coreFilePath,
+            systemDir,
+            savesDir,
+            variables,
+            shaderConfig,
+            refreshRate,
+            preferLowLatencyAudio,
+            enableVirtualFileSystem,
+            enableMicrophone,
+            skipDuplicateFrames,
+            immersiveMode,
+            language,
+            GRAPHICS_API_OPENGL
+        );
+    }
 
     public static native void create(
         int GLESVersion,
@@ -117,7 +159,8 @@ public class LibretroDroid {
         boolean enableMicrophone,
         boolean skipDuplicateFrames,
         ImmersiveMode immersiveMode,
-        String language
+        String language,
+        int graphicsApi
     );
 
     public static native void loadGameFromPath(String gameFilePath);
@@ -245,4 +288,27 @@ public class LibretroDroid {
         String destDirPath,
         String[] ignoredEntries
     );
+
+    public static native VulkanSupportInfo queryVulkanSupport();
+
+    public static native String coreIdentity();
+
+    public static native void vkLoadGameFromPath(String gameFilePath, byte[] sram, byte[] rtc);
+    public static native void vkLoadGameFromBytes(byte[] gameFileBytes, byte[] sram, byte[] rtc);
+    public static native void vkLoadGameFromVirtualFiles(List<DetachedVirtualFile> virtualFiles, byte[] sram, byte[] rtc);
+
+    public static native int vkAttachWindow(Surface surface);
+    public static native int vkWindowChanged(int width, int height);
+    public static native String vkFailureReason();
+    public static native void vkDetachWindow();
+    public static native void vkWindowGone();
+
+    public static native void vkTagInput(long eventNanos);
+    public static native int vkStepFrame(VulkanRetroView retroView);
+    public static native long vkFrameWaitNanos();
+    public static native void vkSetLowLatency(boolean enabled);
+    public static native boolean vkMailboxActive();
+    public static native void vkReleaseContext();
+
+    public static native boolean awaitTeardown(long timeoutMs);
 }

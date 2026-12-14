@@ -281,6 +281,13 @@ void* get_symbol(void* handle, const char* symbol) {
     return result;
 }
 
+void* Core::findSymbol(const char* symbol) const {
+    if (libHandle == nullptr) {
+        return nullptr;
+    }
+    return dlsym(libHandle, symbol);
+}
+
 void Core::open(const std::string& soCorePath) {
     libHandle = dlopen(soCorePath.c_str(), RTLD_LOCAL | RTLD_LAZY);
     if (!libHandle) {

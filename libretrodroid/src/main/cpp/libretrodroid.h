@@ -23,7 +23,12 @@
 #include <EGL/egl.h>
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 #include <array>
+#include <functional>
 #include <string>
 #include <vector>
 #include <unordered_set>
@@ -48,8 +53,11 @@
 #include "renderers/es2/imagerendereres2.h"
 #include "renderers/es3/imagerendereres3.h"
 #include "utils/rect.h"
+#include "vulkan/vkvideo.h"
 
 namespace libretrodroid {
+
+class VulkanHwRender;
 
 class LibretroDroid {
 public:
@@ -96,10 +104,12 @@ public:
         bool enableMicrophone,
         bool duplicateFrames,
         std::optional<ImmersiveMode::Config> immersiveModeConfig,
-        const std::string& language
+        const std::string& language,
+        GraphicsApi graphicsApi
     );
     void resume();
     void step();
+    int64_t vulkanFrameWaitNanos();
     bool stepFrame();
     void pause();
     void destroy();
@@ -109,6 +119,16 @@ public:
     void loadGameFromPath(const std::string &gamePath);
     void loadGameFromBytes(const int8_t *data, size_t size);
     void loadGameFromVirtualFiles(std::vector<VFSFile> virtualFiles);
+    void vkRestoreSaveMemory(std::vector<int8_t>* sram, std::vector<int8_t>* rtc);
+    int takeVulkanLoadError();
+    void setVulkanTeardownHook(std::function<void()> hook);
+    bool awaitVulkanTeardown(int64_t timeoutMs);
+    int takeRejectedCreateError();
+    bool takeVulkanBootTimeout();
+    void endVulkanSession();
+    bool ownsVulkanSession();
+    void vkContextReset(VulkanHwRender* hwRender);
+    bool takeVulkanFrameParams(VkVideoFrameParams& out);
 
     void onKeyEvent(unsigned int port, int action, int keyCode);
     void onMotionEvent(unsigned int port, unsigned int source, float xAxis, float yAxis);
@@ -122,6 +142,7 @@ public:
     void* getCoreMemoryData(unsigned id);
     size_t getCoreMemorySize(unsigned id);
     bool isGameLoaded() const { return gameLoaded; }
+    std::string coreIdentity();
 
     bool requiresVideoRefresh() const;
     void clearRequiresVideoRefresh();
@@ -178,6 +199,12 @@ private:
     float findDefaultAspectRatio(const retro_system_av_info &system_av_info);
     void afterGameLoad();
     void refreshAspectRatioLocked();
+    void finishVulkanGameLoad(bool loaded);
+    void destroyVulkanCoreLocked();
+    bool canStepVulkanLocked();
+    bool vulkanCoreBootingLocked();
+    void runVulkanCoreFrame(bool presentLast);
+    void refreshVulkanAspectRatioLocked();
 
 protected:
     static void callback_hw_video_refresh(const void *data, unsigned width, unsigned height, size_t pitch);
@@ -199,6 +226,36 @@ private:
     bool preferLowLatencyAudio = false;
     bool rumbleEnabled = false;
     bool gameLoaded = false;
+
+    struct VulkanCoreCallCounts {
+        int init = 0;
+        int loadGame = 0;
+        int unloadGame = 0;
+        int deinit = 0;
+        int contextReset = 0;
+        int contextDestroy = 0;
+    };
+
+    std::atomic<GraphicsApi> graphicsApi {GraphicsApi::OPENGL};
+    bool vkCoreInited = false;
+    bool vkCoreGameLoaded = false;
+    bool vkContextResetCalled = false;
+    bool vkRetroRunCalled = false;
+    bool sramRestored = false;
+    int vulkanLoadError = 0;
+    VulkanCoreCallCounts vulkanCoreCalls {};
+    std::function<void()> vulkanTeardownHook;
+    VulkanHwRender* vulkanHwRender = nullptr;
+    bool vkDeviceLostLogged = false;
+    static constexpr int64_t VK_BOOT_POLL_NANOS = 4000000;
+    int (*vkCoreBootState)() = nullptr;
+    bool vkBootWaitStarted = false;
+    bool vkBootTimedOut = false;
+    std::atomic<bool> vkBootTimeoutPending {false};
+    std::chrono::steady_clock::time_point vkBootWaitStart {};
+    std::unique_ptr<VkVideo> vkVideo;
+    VkVideoFrameParams vkFrameParams {};
+    bool vkFrameParamsReady = false;
 
     ShaderManager::Config fragmentShaderConfig = ShaderManager::Config {
         ShaderManager::Type::SHADER_DEFAULT, { }
@@ -228,7 +285,21 @@ private:
     std::mutex coreLock;
     std::mutex inputMutex;
 
+    std::mutex identityMutex;
+    std::string coreLibraryName;
+    std::string coreLibraryVersion;
+    std::string coreLibraryPath;
+    std::string coreFileIdentity;
+
     std::unique_ptr<Core> core;
+    std::vector<std::unique_ptr<Core>> retainedVulkanCores;
+
+    std::mutex teardownMutex;
+    std::condition_variable teardownDone;
+    bool vulkanSessionOpen = false;
+    int openGlSessions = 0;
+    std::atomic<int> rejectedCreateError {0};
+    std::thread::id vulkanSessionThread;
     std::unique_ptr<Audio> audio;
     std::unique_ptr<Video> video;
     std::unique_ptr<FPSSync> fpsSync;

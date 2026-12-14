@@ -82,6 +82,7 @@ private:
     std::recursive_mutex m_mutex;
     bool m_initialized = false;
     bool m_memory_initialized = false;
+    uint32_t m_memory_map_revision = 0;
     std::atomic<bool> m_hardcore { false };
     uint32_t m_console_id = 0;
     int64_t m_next_request_id = 0;

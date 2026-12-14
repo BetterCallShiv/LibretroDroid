@@ -31,6 +31,7 @@ public:
 
     void reset();
     unsigned advanceFrames();
+    double secondsUntilNextFrame() const;
     void wait();
     double getTimeStretchFactor();
     bool consumeTimingChanged();

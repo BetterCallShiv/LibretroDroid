@@ -65,6 +65,65 @@ file(GLOB_RECURSE RCHEEVOS_SRC
         rcheevos/src/util/*.c
 )
 
+set(GLSLANG_DIR ${ANDROID_NDK}/sources/third_party/shaderc/third_party/glslang)
+set(GLSLANG_GENERATED_DIR ${CMAKE_CURRENT_BINARY_DIR}/glslang-generated)
+file(READ ${GLSLANG_DIR}/CHANGES.md GLSLANG_CHANGES)
+string(REGEX MATCH "## ([0-9]+)\\.([0-9]+)\\.([0-9]+)" GLSLANG_VERSION_LINE "${GLSLANG_CHANGES}")
+set(major ${CMAKE_MATCH_1})
+set(minor ${CMAKE_MATCH_2})
+set(patch ${CMAKE_MATCH_3})
+set(flavor "")
+configure_file(${GLSLANG_DIR}/build_info.h.tmpl ${GLSLANG_GENERATED_DIR}/glslang/build_info.h @ONLY)
+
+add_library(lrd_glslang STATIC
+        ${GLSLANG_DIR}/glslang/OSDependent/Unix/ossource.cpp
+        ${GLSLANG_DIR}/OGLCompilersDLL/InitializeDll.cpp
+        ${GLSLANG_DIR}/glslang/GenericCodeGen/CodeGen.cpp
+        ${GLSLANG_DIR}/glslang/GenericCodeGen/Link.cpp
+        ${GLSLANG_DIR}/glslang/MachineIndependent/attribute.cpp
+        ${GLSLANG_DIR}/glslang/MachineIndependent/Constant.cpp
+        ${GLSLANG_DIR}/glslang/MachineIndependent/glslang_tab.cpp
+        ${GLSLANG_DIR}/glslang/MachineIndependent/InfoSink.cpp
+        ${GLSLANG_DIR}/glslang/MachineIndependent/Initialize.cpp
+        ${GLSLANG_DIR}/glslang/MachineIndependent/Intermediate.cpp
+        ${GLSLANG_DIR}/glslang/MachineIndependent/intermOut.cpp
+        ${GLSLANG_DIR}/glslang/MachineIndependent/IntermTraverse.cpp
+        ${GLSLANG_DIR}/glslang/MachineIndependent/iomapper.cpp
+        ${GLSLANG_DIR}/glslang/MachineIndependent/limits.cpp
+        ${GLSLANG_DIR}/glslang/MachineIndependent/linkValidate.cpp
+        ${GLSLANG_DIR}/glslang/MachineIndependent/parseConst.cpp
+        ${GLSLANG_DIR}/glslang/MachineIndependent/ParseContextBase.cpp
+        ${GLSLANG_DIR}/glslang/MachineIndependent/ParseHelper.cpp
+        ${GLSLANG_DIR}/glslang/MachineIndependent/PoolAlloc.cpp
+        ${GLSLANG_DIR}/glslang/MachineIndependent/propagateNoContraction.cpp
+        ${GLSLANG_DIR}/glslang/MachineIndependent/reflection.cpp
+        ${GLSLANG_DIR}/glslang/MachineIndependent/RemoveTree.cpp
+        ${GLSLANG_DIR}/glslang/MachineIndependent/Scan.cpp
+        ${GLSLANG_DIR}/glslang/MachineIndependent/ShaderLang.cpp
+        ${GLSLANG_DIR}/glslang/MachineIndependent/SpirvIntrinsics.cpp
+        ${GLSLANG_DIR}/glslang/MachineIndependent/SymbolTable.cpp
+        ${GLSLANG_DIR}/glslang/MachineIndependent/Versions.cpp
+        ${GLSLANG_DIR}/glslang/MachineIndependent/preprocessor/PpAtom.cpp
+        ${GLSLANG_DIR}/glslang/MachineIndependent/preprocessor/PpContext.cpp
+        ${GLSLANG_DIR}/glslang/MachineIndependent/preprocessor/Pp.cpp
+        ${GLSLANG_DIR}/glslang/MachineIndependent/preprocessor/PpScanner.cpp
+        ${GLSLANG_DIR}/glslang/MachineIndependent/preprocessor/PpTokens.cpp
+        ${GLSLANG_DIR}/SPIRV/GlslangToSpv.cpp
+        ${GLSLANG_DIR}/SPIRV/InReadableOrder.cpp
+        ${GLSLANG_DIR}/SPIRV/Logger.cpp
+        ${GLSLANG_DIR}/SPIRV/SpvBuilder.cpp
+        ${GLSLANG_DIR}/SPIRV/SpvPostProcess.cpp
+        ${GLSLANG_DIR}/SPIRV/SpvTools.cpp
+        ${GLSLANG_DIR}/SPIRV/disassemble.cpp
+        ${GLSLANG_DIR}/SPIRV/doc.cpp
+)
+target_include_directories(lrd_glslang
+        PUBLIC ${GLSLANG_DIR}
+        PRIVATE ${GLSLANG_DIR}/glslang/MachineIndependent ${GLSLANG_GENERATED_DIR}
+)
+target_compile_definitions(lrd_glslang PRIVATE GLSLANG_OSINCLUDE_UNIX)
+target_compile_options(lrd_glslang PRIVATE -fno-exceptions -fno-rtti -w -Os -ffunction-sections -fdata-sections)
+
 add_library(libretrodroid SHARED
         libretrodroidjni.h
         libretrodroidjni.cpp
@@ -138,9 +197,27 @@ add_library(libretrodroid SHARED
         retroachievements.cpp
         sevenzip.h
         sevenzip.cpp
+        vulkan/vkloader.h
+        vulkan/vkloader.cpp
+        vulkan/vkprobe.h
+        vulkan/vkprobe.cpp
+        vulkan/vkcontext.h
+        vulkan/vkcontext.cpp
+        vulkan/vkpresenter.h
+        vulkan/vkpresenter.cpp
+        vulkan/vkvideo.h
+        vulkan/vkvideo.cpp
+        vulkan/vkshadercompiler.h
+        vulkan/vkshadercompiler.cpp
+        vulkan/vkfilterchain.h
+        vulkan/vkfilterchain.cpp
+        vulkan/vkimmersive.h
+        vulkan/vkimmersive.cpp
         ${LIBRETRO_COMMON}
         ${RCHEEVOS_SRC}
 )
+
+target_compile_definitions(libretrodroid PRIVATE VK_NO_PROTOTYPES VK_USE_PLATFORM_ANDROID_KHR)
 
 # Support 16k pages for Android 15
 target_link_options(libretrodroid PRIVATE "-Wl,-z,max-page-size=16384")
@@ -153,4 +230,5 @@ target_link_libraries(libretrodroid
                       oboe
                       GLESv3
                       z
+                      lrd_glslang
 )
