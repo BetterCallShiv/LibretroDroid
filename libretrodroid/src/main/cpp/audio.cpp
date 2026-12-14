@@ -69,16 +69,6 @@ bool Audio::initializeStreamLocked() {
 
     if (audioLatencySettings->useLowLatencyStream) {
         builder.setPerformanceMode(oboe::PerformanceMode::LowLatency);
-    } else {
-        int32_t defaultOutputRate = oboe::DefaultStreamValues::SampleRate > 0
-            ? oboe::DefaultStreamValues::SampleRate
-            : 48000;
-        int32_t outputCallbackFrames = std::clamp(
-            roundToEven(static_cast<int32_t>(std::lround(defaultOutputRate * 0.02))),
-            256,
-            960
-        );
-        builder.setFramesPerCallback(outputCallbackFrames);
     }
 
     std::shared_ptr<oboe::AudioStream> newStream = nullptr;
@@ -86,10 +76,26 @@ bool Audio::initializeStreamLocked() {
     if (result == oboe::Result::OK && newStream != nullptr) {
         stream = std::move(newStream);
         double streamRate = static_cast<double>(stream->getSampleRate());
+        double rateRatio = streamRate > 0.0 ? (inputSampleRate / streamRate) : 1.0;
         baseConversionFactor.store(
-            streamRate > 0.0 ? (inputSampleRate / streamRate) : 1.0,
+            rateRatio,
             std::memory_order_relaxed
         );
+        if (!audioLatencySettings->useLowLatencyStream) {
+            int32_t streamBufferFrames = stream->getBufferSizeInFrames();
+            if (streamBufferFrames > 0) {
+                int32_t burstHeadroomFrames = roundToEven(
+                    static_cast<int32_t>(std::lround(static_cast<double>(streamBufferFrames) * rateRatio * 2.0))
+                );
+                int32_t maxLegacyFrames = roundToEven(
+                    static_cast<int32_t>(std::lround(inputSampleRate * 0.3))
+                );
+                audioBufferSizeFrames = std::max(
+                    audioBufferSizeFrames,
+                    std::min(burstHeadroomFrames, std::max(audioBufferSizeFrames, maxLegacyFrames))
+                );
+            }
+        }
         fifoBuffer = std::make_unique<oboe::FifoBuffer>(sizeof(int16_t) * 2, audioBufferSizeFrames);
         latencyTuner = audioLatencySettings->useLowLatencyStream
             ? std::make_unique<oboe::LatencyTuner>(*stream)
@@ -248,6 +254,7 @@ oboe::DataCallbackResult Audio::onAudioReady(oboe::AudioStream *oboeStream, void
         errorIntegral = 0.0;
         lastOutputL = 0.0f;
         lastOutputR = 0.0f;
+        needsFadeIn = true;
         consecutiveUnderruns = 0;
         resetTimeStretchState();
         prebuffering.store(true, std::memory_order_relaxed);
@@ -263,6 +270,7 @@ oboe::DataCallbackResult Audio::onAudioReady(oboe::AudioStream *oboeStream, void
             return oboe::DataCallbackResult::Continue;
         }
         prebuffering.store(false, std::memory_order_relaxed);
+        needsFadeIn = true;
         consecutiveUnderruns = 0;
     }
 
@@ -278,8 +286,11 @@ oboe::DataCallbackResult Audio::onAudioReady(oboe::AudioStream *oboeStream, void
             int32_t copyFrames = std::min(numFrames - outPos, stretchOutCount);
             const int16_t* src = &stretchOutBuf[stretchOutReadPos * 2];
             std::memcpy(&outputArray[outPos * 2], src, static_cast<size_t>(copyFrames) * 2 * sizeof(int16_t));
+            if (needsFadeIn) {
+                applyFadeIn(&outputArray[outPos * 2], copyFrames);
+            }
             if (!stretchActive) {
-                appendRecentOutput(src, copyFrames);
+                appendRecentOutput(&outputArray[outPos * 2], copyFrames);
             }
             stretchOutReadPos += copyFrames;
             stretchOutCount -= copyFrames;
@@ -308,6 +319,8 @@ oboe::DataCallbackResult Audio::onAudioReady(oboe::AudioStream *oboeStream, void
                     );
                     stretchOutReadPos = 0;
                     stretchOutCount = flushCount;
+                } else {
+                    needsFadeIn = true;
                 }
                 stretchSrcCount = 0;
                 stretchActive = false;
@@ -390,6 +403,9 @@ oboe::DataCallbackResult Audio::onAudioReady(oboe::AudioStream *oboeStream, void
         bool ok = resampler.resampleFromFifo(*fifoBuffer, &outputArray[outPos * 2], remaining, finalConversionFactor, underrunFrame);
         int32_t produced = ok ? remaining : underrunFrame;
         if (produced > 0) {
+            if (needsFadeIn) {
+                applyFadeIn(&outputArray[outPos * 2], produced);
+            }
             appendRecentOutput(&outputArray[outPos * 2], produced);
             lastOutputL = static_cast<float>(outputArray[(outPos + produced - 1) * 2]);
             lastOutputR = static_cast<float>(outputArray[(outPos + produced - 1) * 2 + 1]);
@@ -600,8 +616,25 @@ void Audio::fadeOutputToSilence(
     }
 }
 
+void Audio::applyFadeIn(int16_t* outputArray, int32_t frames) {
+    if (frames <= 0) {
+        return;
+    }
+    int32_t fadeFrames = std::min(frames, FADE_IN_FRAMES);
+    float invFade = 1.0f / static_cast<float>(fadeFrames);
+    for (int32_t i = 0; i < fadeFrames; ++i) {
+        float t = static_cast<float>(i + 1) * invFade;
+        float sampleL = lastOutputL + (static_cast<float>(outputArray[i * 2]) - lastOutputL) * t;
+        float sampleR = lastOutputR + (static_cast<float>(outputArray[i * 2 + 1]) - lastOutputR) * t;
+        outputArray[i * 2] = static_cast<int16_t>(std::clamp(std::lroundf(sampleL), -32768L, 32767L));
+        outputArray[i * 2 + 1] = static_cast<int16_t>(std::clamp(std::lroundf(sampleR), -32768L, 32767L));
+    }
+    needsFadeIn = false;
+}
+
 void Audio::fadeAndTrackUnderrun(int16_t* outputArray, int32_t startFrame, int32_t numFrames) {
     fadeOutputToSilence(outputArray, startFrame, numFrames, lastOutputL, lastOutputR);
+    needsFadeIn = true;
     if (fifoBuffer && fifoBuffer->getFullFramesAvailable() == 0 &&
         ++consecutiveUnderruns >= MAX_UNDERRUN_CALLBACKS_BEFORE_REBUFFER) {
         prebuffering.store(true, std::memory_order_relaxed);

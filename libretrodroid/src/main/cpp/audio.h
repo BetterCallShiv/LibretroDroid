@@ -86,6 +86,7 @@ public:
 private:
     static int32_t roundToEven(int32_t x);
     static void fadeOutputToSilence(int16_t* outputArray, int32_t startFrame, int32_t numFrames, float& lastL, float& lastR);
+    void applyFadeIn(int16_t* outputArray, int32_t frames);
     void fadeAndTrackUnderrun(int16_t* outputArray, int32_t startFrame, int32_t numFrames);
     void appendRecentOutput(const int16_t* samples, int32_t frames);
     int32_t pullSourceFrames(oboe::FifoBuffer& fifo, double factor, int32_t targetTotalFrames);
@@ -124,6 +125,7 @@ private:
 
     static constexpr int64_t CALLBACK_STALL_THRESHOLD_NS = 500000000LL;
     static constexpr int32_t MAX_UNDERRUN_CALLBACKS_BEFORE_REBUFFER = 4;
+    static constexpr int32_t FADE_IN_FRAMES = 128;
     static constexpr int32_t STRETCH_SEQ_FRAMES = 640;
     static constexpr int32_t STRETCH_OVERLAP_FRAMES = 192;
     static constexpr int32_t STRETCH_HOP_OUT = STRETCH_SEQ_FRAMES - STRETCH_OVERLAP_FRAMES;
@@ -135,6 +137,7 @@ private:
     double errorIntegral = 0.0;
     float lastOutputL = 0.0f;
     float lastOutputR = 0.0f;
+    bool needsFadeIn = false;
     int32_t consecutiveUnderruns = 0;
     std::atomic<int64_t> lastCallbackTimeNs { 0 };
     std::atomic<bool> shuttingDown { false };
