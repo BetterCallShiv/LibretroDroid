@@ -231,6 +231,7 @@ void Environment::deinitialize() {
     requestedVulkan = false;
     negotiationInterface = nullptr;
     negotiationMaxVersion = 0;
+    vulkanHwRenderInterface = nullptr;
     vulkanEnvTrace.clear();
     screenRotation = 0;
     screenRotationUpdated = false;

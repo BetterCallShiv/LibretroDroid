@@ -210,6 +210,12 @@ public class LibretroDroid {
 
     public static native void updateVariable(Variable variable);
     public static native Variable[] getVariables();
+    public static native Variable[] probeVariables(
+        String coreFilePath,
+        String systemDir,
+        String savesDir,
+        String language
+    );
 
     public static native int availableDisks();
     public static native int currentDisk();

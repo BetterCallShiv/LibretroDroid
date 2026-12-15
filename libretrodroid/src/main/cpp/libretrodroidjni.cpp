@@ -205,6 +205,45 @@ jint attachVulkanWindow(JNIEnv* env, jobject surface, VulkanHwRender*& hwRender)
     return VK_ATTACH_OK;
 }
 
+jstring newJniStringUtf8(JNIEnv* env, const std::string& utf8) {
+    std::vector<jchar> utf16;
+    utf16.reserve(utf8.size());
+    size_t i = 0;
+    while (i < utf8.size()) {
+        uint8_t b0 = static_cast<uint8_t>(utf8[i]);
+        uint32_t cp = 0xFFFDu;
+        if (b0 < 0x80u) {
+            cp = b0;
+            i += 1;
+        } else if ((b0 & 0xE0u) == 0xC0u && i + 1 < utf8.size()) {
+            cp = ((b0 & 0x1Fu) << 6) | (static_cast<uint8_t>(utf8[i + 1]) & 0x3Fu);
+            i += 2;
+        } else if ((b0 & 0xF0u) == 0xE0u && i + 2 < utf8.size()) {
+            cp = ((b0 & 0x0Fu) << 12) |
+                ((static_cast<uint8_t>(utf8[i + 1]) & 0x3Fu) << 6) |
+                (static_cast<uint8_t>(utf8[i + 2]) & 0x3Fu);
+            i += 3;
+        } else if ((b0 & 0xF8u) == 0xF0u && i + 3 < utf8.size()) {
+            cp = ((b0 & 0x07u) << 18) |
+                ((static_cast<uint8_t>(utf8[i + 1]) & 0x3Fu) << 12) |
+                ((static_cast<uint8_t>(utf8[i + 2]) & 0x3Fu) << 6) |
+                (static_cast<uint8_t>(utf8[i + 3]) & 0x3Fu);
+            i += 4;
+        } else {
+            i += 1;
+        }
+
+        if (cp <= 0xFFFFu) {
+            utf16.push_back(static_cast<jchar>(cp));
+        } else {
+            cp -= 0x10000u;
+            utf16.push_back(static_cast<jchar>(0xD800u + (cp >> 10)));
+            utf16.push_back(static_cast<jchar>(0xDC00u + (cp & 0x3FFu)));
+        }
+    }
+    return env->NewString(utf16.data(), static_cast<jsize>(utf16.size()));
+}
+
 }
 
 extern "C" {
@@ -240,37 +279,86 @@ JNIEXPORT void JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_updateVari
     Environment::getInstance().updateVariable(v.key, v.value);
 }
 
+static jobjectArray variablesToJavaArray(JNIEnv* env, const std::vector<Variable>& variables) {
+    jclass variableClass = env->FindClass("com/swordfish/libretrodroid/Variable");
+    if (variableClass == nullptr) {
+        return nullptr;
+    }
+    jmethodID variableMethodID = env->GetMethodID(variableClass, "<init>", "()V");
+    jfieldID jKeyField = env->GetFieldID(variableClass, "key", "Ljava/lang/String;");
+    jfieldID jValueField = env->GetFieldID(variableClass, "value", "Ljava/lang/String;");
+    jfieldID jDescriptionField = env->GetFieldID(variableClass, "description", "Ljava/lang/String;");
+    if (variableMethodID == nullptr || jKeyField == nullptr || jValueField == nullptr || jDescriptionField == nullptr) {
+        env->DeleteLocalRef(variableClass);
+        return nullptr;
+    }
+
+    jobjectArray result = env->NewObjectArray(static_cast<jsize>(variables.size()), variableClass, nullptr);
+    if (result == nullptr) {
+        env->DeleteLocalRef(variableClass);
+        return nullptr;
+    }
+    for (size_t i = 0; i < variables.size(); i++) {
+        jobject jVariable = env->NewObject(variableClass, variableMethodID);
+        if (jVariable == nullptr) {
+            continue;
+        }
+        jstring jKey = newJniStringUtf8(env, variables[i].key);
+        jstring jValue = newJniStringUtf8(env, variables[i].value);
+        jstring jDescription = newJniStringUtf8(env, variables[i].description);
+        if (jKey != nullptr) {
+            env->SetObjectField(jVariable, jKeyField, jKey);
+            env->DeleteLocalRef(jKey);
+        }
+        if (jValue != nullptr) {
+            env->SetObjectField(jVariable, jValueField, jValue);
+            env->DeleteLocalRef(jValue);
+        }
+        if (jDescription != nullptr) {
+            env->SetObjectField(jVariable, jDescriptionField, jDescription);
+            env->DeleteLocalRef(jDescription);
+        }
+        env->SetObjectArrayElement(result, static_cast<jsize>(i), jVariable);
+        env->DeleteLocalRef(jVariable);
+    }
+    env->DeleteLocalRef(variableClass);
+    return result;
+}
+
 JNIEXPORT jobjectArray JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_getVariables(
     JNIEnv* env,
     jclass obj
 ) {
-    jclass variableClass = env->FindClass("com/swordfish/libretrodroid/Variable");
-    jmethodID variableMethodID = env->GetMethodID(variableClass, "<init>", "()V");
+    return variablesToJavaArray(env, Environment::getInstance().getVariables());
+}
 
-    auto variables = Environment::getInstance().getVariables();
-    jobjectArray result = env->NewObjectArray(variables.size(), variableClass, nullptr);
-
-    for (int i = 0; i < variables.size(); i++) {
-        jobject jVariable = env->NewObject(variableClass, variableMethodID);
-
-        jfieldID jKeyField = env->GetFieldID(variableClass, "key", "Ljava/lang/String;");
-        jfieldID jValueField = env->GetFieldID(variableClass, "value", "Ljava/lang/String;");
-        jfieldID jDescriptionField = env->GetFieldID(
-            variableClass,
-            "description",
-            "Ljava/lang/String;"
-        );
-
-        env->SetObjectField(jVariable, jKeyField, env->NewStringUTF(variables[i].key.data()));
-        env->SetObjectField(jVariable, jValueField, env->NewStringUTF(variables[i].value.data()));
-        env->SetObjectField(
-            jVariable,
-            jDescriptionField,
-            env->NewStringUTF(variables[i].description.data()));
-
-        env->SetObjectArrayElement(result, i, jVariable);
+JNIEXPORT jobjectArray JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_probeVariables(
+    JNIEnv* env,
+    jclass obj,
+    jstring coreFilePath,
+    jstring systemDir,
+    jstring savesDir,
+    jstring language
+) {
+    if (coreFilePath == nullptr) {
+        return variablesToJavaArray(env, {});
     }
-    return result;
+    try {
+        auto corePath = JniString(env, coreFilePath);
+        auto systemDirectory = systemDir != nullptr ? JniString(env, systemDir).stdString() : std::string();
+        auto savesDirectory = savesDir != nullptr ? JniString(env, savesDir).stdString() : std::string();
+        auto deviceLanguage = language != nullptr ? JniString(env, language).stdString() : std::string("en");
+        auto variables = LibretroDroid::getInstance().probeVariables(
+            corePath.stdString(),
+            systemDirectory,
+            savesDirectory,
+            deviceLanguage
+        );
+        return variablesToJavaArray(env, variables);
+    } catch (std::exception& exception) {
+        LOGE("Error in probeVariables: %s", exception.what());
+        return variablesToJavaArray(env, {});
+    }
 }
 
 JNIEXPORT jobjectArray JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_getControllers(
@@ -1141,45 +1229,6 @@ JNIEXPORT void JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_loginRetro
     std::string username = JniString(env, jUsername).stdString();
     std::string credential = JniString(env, jPasswordOrToken).stdString();
     RetroAchievementsManager::getInstance().login(username, credential, (bool) jIsPassword);
-}
-
-static jstring newJniStringUtf8(JNIEnv* env, const std::string& utf8) {
-    std::vector<jchar> utf16;
-    utf16.reserve(utf8.size());
-    size_t i = 0;
-    while (i < utf8.size()) {
-        uint8_t b0 = static_cast<uint8_t>(utf8[i]);
-        uint32_t cp = 0xFFFDu;
-        if (b0 < 0x80u) {
-            cp = b0;
-            i += 1;
-        } else if ((b0 & 0xE0u) == 0xC0u && i + 1 < utf8.size()) {
-            cp = ((b0 & 0x1Fu) << 6) | (static_cast<uint8_t>(utf8[i + 1]) & 0x3Fu);
-            i += 2;
-        } else if ((b0 & 0xF0u) == 0xE0u && i + 2 < utf8.size()) {
-            cp = ((b0 & 0x0Fu) << 12) |
-                ((static_cast<uint8_t>(utf8[i + 1]) & 0x3Fu) << 6) |
-                (static_cast<uint8_t>(utf8[i + 2]) & 0x3Fu);
-            i += 3;
-        } else if ((b0 & 0xF8u) == 0xF0u && i + 3 < utf8.size()) {
-            cp = ((b0 & 0x07u) << 18) |
-                ((static_cast<uint8_t>(utf8[i + 1]) & 0x3Fu) << 12) |
-                ((static_cast<uint8_t>(utf8[i + 2]) & 0x3Fu) << 6) |
-                (static_cast<uint8_t>(utf8[i + 3]) & 0x3Fu);
-            i += 4;
-        } else {
-            i += 1;
-        }
-
-        if (cp <= 0xFFFFu) {
-            utf16.push_back(static_cast<jchar>(cp));
-        } else {
-            cp -= 0x10000u;
-            utf16.push_back(static_cast<jchar>(0xD800u + (cp >> 10)));
-            utf16.push_back(static_cast<jchar>(0xDC00u + (cp & 0x3FFu)));
-        }
-    }
-    return env->NewString(utf16.data(), static_cast<jsize>(utf16.size()));
 }
 
 JNIEXPORT jobjectArray JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_listSevenZipEntries(

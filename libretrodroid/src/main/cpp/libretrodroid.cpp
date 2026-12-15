@@ -198,8 +198,107 @@ void LibretroDroid::updateVariable(const Variable& variable) {
     Environment::getInstance().updateVariable(variable.key, variable.value);
 }
 
+namespace {
+
+uintptr_t probeDummyFramebuffer() {
+    return 0;
+}
+
+void probeDummyVideoRefresh(const void*, unsigned, unsigned, size_t) {
+}
+
+void probeDummyAudioSample(int16_t, int16_t) {
+}
+
+size_t probeDummyAudioSampleBatch(const int16_t*, size_t frames) {
+    return frames;
+}
+
+void probeDummyInputPoll() {
+}
+
+int16_t probeDummyInputState(unsigned, unsigned, unsigned, unsigned) {
+    return 0;
+}
+
+} // namespace
+
 std::vector<Variable> LibretroDroid::getVariables() {
     return Environment::getInstance().getVariables();
+}
+
+std::vector<Variable> LibretroDroid::probeVariables(
+    const std::string& soFilePath,
+    const std::string& systemDir,
+    const std::string& savesDir,
+    const std::string& language
+) {
+    std::lock_guard<std::mutex> probeGuard(probeMutex);
+    if (soFilePath.empty()) {
+        return {};
+    }
+    {
+        std::lock_guard<std::mutex> latch(teardownMutex);
+        if (vulkanSessionOpen || openGlSessions > 0 || core != nullptr || gameLoaded) {
+            LOGW("probeVariables: active session exists, refusing probe");
+            return {};
+        }
+        openGlSessions++;
+    }
+
+    std::unique_ptr<Core> probeCore;
+    bool didInit = false;
+    auto cleanup = [&]() {
+        if (didInit && probeCore && probeCore->retro_deinit != nullptr) {
+            try {
+                probeCore->retro_deinit();
+            } catch (...) {
+            }
+            didInit = false;
+        }
+        probeCore.reset();
+        Environment::getInstance().deinitialize();
+        std::lock_guard<std::mutex> latch(teardownMutex);
+        if (openGlSessions > 0) {
+            openGlSessions--;
+        }
+        teardownDone.notify_all();
+    };
+
+    try {
+        Environment::getInstance().deinitialize();
+        Environment::getInstance().initialize(systemDir, savesDir, &probeDummyFramebuffer);
+        Environment::getInstance().setGraphicsApi(GraphicsApi::OPENGL);
+        Environment::getInstance().setHWGLESVersion(3, 0);
+        Environment::getInstance().setLanguage(language);
+        Environment::getInstance().setEnableVirtualFileSystem(false);
+        Environment::getInstance().setEnableMicrophone(false);
+
+        probeCore = std::make_unique<Core>(soFilePath);
+        probeCore->retro_set_video_refresh(&probeDummyVideoRefresh);
+        probeCore->retro_set_environment(&Environment::callback_environment);
+        probeCore->retro_set_audio_sample(&probeDummyAudioSample);
+        probeCore->retro_set_audio_sample_batch(&probeDummyAudioSampleBatch);
+        probeCore->retro_set_input_poll(&probeDummyInputPoll);
+        probeCore->retro_set_input_state(&probeDummyInputState);
+
+        std::vector<Variable> vars = Environment::getInstance().getVariables();
+        if (vars.empty() && probeCore->retro_init != nullptr) {
+            probeCore->retro_init();
+            didInit = true;
+            vars = Environment::getInstance().getVariables();
+        }
+        cleanup();
+        return vars;
+    } catch (std::exception& e) {
+        LOGE("probeVariables failed for %s: %s", soFilePath.c_str(), e.what());
+        cleanup();
+        return {};
+    } catch (...) {
+        LOGE("probeVariables failed with unknown error for %s", soFilePath.c_str());
+        cleanup();
+        return {};
+    }
 }
 
 std::vector<std::vector<struct Controller>> LibretroDroid::getControllers() {

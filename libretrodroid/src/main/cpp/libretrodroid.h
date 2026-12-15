@@ -148,6 +148,12 @@ public:
     void clearRequiresVideoRefresh();
 
     std::vector<Variable> getVariables();
+    std::vector<Variable> probeVariables(
+        const std::string& soFilePath,
+        const std::string& systemDir,
+        const std::string& savesDir,
+        const std::string& language
+    );
     void updateVariable(const Variable& variable);
 
     std::vector<std::vector<struct Controller>> getControllers();
@@ -283,6 +289,7 @@ private:
     size_t singleSampleFrames = 0;
 
     std::mutex coreLock;
+    std::mutex probeMutex;
     std::mutex inputMutex;
 
     std::mutex identityMutex;
