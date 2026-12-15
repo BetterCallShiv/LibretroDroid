@@ -314,6 +314,7 @@ public class LibretroDroid {
     public static native long vkFrameWaitNanos();
     public static native void vkSetLowLatency(boolean enabled);
     public static native boolean vkMailboxActive();
+    public static native boolean vkNeedsFramePacer();
     public static native void vkReleaseContext();
 
     public static native boolean awaitTeardown(long timeoutMs);

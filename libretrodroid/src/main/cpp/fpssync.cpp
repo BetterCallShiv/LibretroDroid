@@ -22,49 +22,65 @@
 
 namespace libretrodroid {
 
+unsigned FPSSync::stepAccumulated(double elapsed) {
+    accumulatedSeconds = std::min(accumulatedSeconds + std::max(0.0, elapsed), frameDuration * 2.0);
+    unsigned frames = static_cast<unsigned>(std::floor(accumulatedSeconds / frameDuration));
+    accumulatedSeconds -= static_cast<double>(frames) * frameDuration;
+    return frames;
+}
+
 unsigned FPSSync::advanceFrames() {
     auto now = std::chrono::steady_clock::now();
     if (lastUpdate == MIN_TIME) {
         start();
         lastUpdate = now;
         emaFramePeriod = frameDuration;
+        fastVSyncFrames = 0;
         return 1;
     }
 
     double elapsed = std::chrono::duration<double>(now - lastUpdate).count();
     lastUpdate = now;
 
+    if (warmupFramesRemaining > 0) {
+        warmupFramesRemaining--;
+        emaFramePeriod = frameDuration;
+        fastVSyncFrames = 0;
+        if (useVSync) {
+            return 1;
+        }
+        return stepAccumulated(elapsed);
+    }
+
     if (elapsed > 0.001 && elapsed < frameDuration * 2.5) {
         emaFramePeriod = emaFramePeriod * 0.85 + elapsed * 0.15;
     }
 
-    if (warmupFramesRemaining > 0) {
-        warmupFramesRemaining--;
-        if (useVSync) {
-            return 1;
-        }
-    }
-
     if (useVSync) {
-        if (emaFramePeriod >= frameDuration * 0.84) {
-            if (elapsed >= frameDuration * 1.65 && emaFramePeriod < frameDuration * 1.35) {
-                return std::min(2u, static_cast<unsigned>(std::floor((elapsed + frameDuration * 0.25) / frameDuration)));
+        if (emaFramePeriod < frameDuration * 0.84 && elapsed < frameDuration * 0.88) {
+            if (++fastVSyncFrames >= 12) {
+                useVSync = false;
+                fastVSyncFrames = 0;
+                recoveryStableFrames = 0;
+                timingChanged = true;
+                accumulatedSeconds = 0.0;
+                return stepAccumulated(elapsed);
             }
-            return 1;
+        } else {
+            fastVSyncFrames = 0;
         }
-        useVSync = false;
-        recoveryStableFrames = 0;
-        timingChanged = true;
-        accumulatedSeconds = std::min(std::max(0.0, elapsed), frameDuration * 2.0);
-        unsigned frames = static_cast<unsigned>(std::floor(accumulatedSeconds / frameDuration));
-        accumulatedSeconds -= static_cast<double>(frames) * frameDuration;
-        return frames;
+
+        if (elapsed >= frameDuration * 1.65 && emaFramePeriod < frameDuration * 1.35) {
+            return std::min(2u, static_cast<unsigned>(std::floor((elapsed + frameDuration * 0.25) / frameDuration)));
+        }
+        return 1;
     }
 
     // Recover VSync pacing only after sustained stability near content rate to avoid hysteresis bounce.
     if (matchesScreenRefreshRate && emaFramePeriod >= frameDuration * 0.94) {
         if (++recoveryStableFrames >= 30) {
             useVSync = true;
+            fastVSyncFrames = 0;
             recoveryStableFrames = 0;
             timingChanged = true;
             accumulatedSeconds = 0.0;
@@ -79,11 +95,7 @@ unsigned FPSSync::advanceFrames() {
         return 1;
     }
 
-    accumulatedSeconds = std::min(accumulatedSeconds + std::max(0.0, elapsed), frameDuration * 2.0);
-
-    unsigned frames = static_cast<unsigned>(std::floor(accumulatedSeconds / frameDuration));
-    accumulatedSeconds -= static_cast<double>(frames) * frameDuration;
-    return frames;
+    return stepAccumulated(elapsed);
 }
 
 double FPSSync::secondsUntilNextFrame() const {
@@ -114,6 +126,7 @@ void FPSSync::reset() {
     accumulatedSeconds = 0.0;
     emaFramePeriod = frameDuration;
     warmupFramesRemaining = 10;
+    fastVSyncFrames = 0;
     recoveryStableFrames = 0;
     if (useVSync != matchesScreenRefreshRate) {
         useVSync = matchesScreenRefreshRate;

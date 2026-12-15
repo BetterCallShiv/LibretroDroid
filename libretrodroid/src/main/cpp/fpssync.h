@@ -35,6 +35,7 @@ public:
     void wait();
     double getTimeStretchFactor();
     bool consumeTimingChanged();
+    bool isUsingVSync() const { return useVSync; }
 
 private:
     double screenRefreshRate;
@@ -43,11 +44,13 @@ private:
     bool useVSync;
     bool timingChanged = false;
     unsigned warmupFramesRemaining = 0;
+    unsigned fastVSyncFrames = 0;
     unsigned recoveryStableFrames = 0;
     const double FPS_TOLERANCE = 1.5;
 
     const TimePoint MIN_TIME = TimePoint::min();
     void start();
+    unsigned stepAccumulated(double elapsed);
 
     TimePoint lastUpdate = MIN_TIME;
     double frameDuration = 1.0 / 60.0;

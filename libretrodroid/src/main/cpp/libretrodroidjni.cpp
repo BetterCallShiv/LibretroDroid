@@ -1713,6 +1713,26 @@ JNIEXPORT jboolean JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_vkMail
     return vulkanViewPresenter && vulkanViewPresenter->isMailbox() ? JNI_TRUE : JNI_FALSE;
 }
 
+JNIEXPORT jboolean JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_vkNeedsFramePacer(
+    JNIEnv* env,
+    jclass obj
+) {
+    bool mailboxActive = false;
+    {
+        std::lock_guard<std::mutex> lock(vulkanViewMutex);
+        mailboxActive = vulkanViewPresenter && vulkanViewPresenter->isMailbox();
+    }
+    if (mailboxActive) {
+        return JNI_TRUE;
+    }
+    try {
+        return LibretroDroid::getInstance().vulkanNeedsVsyncPacer() ? JNI_TRUE : JNI_FALSE;
+    } catch (std::exception& exception) {
+        LOGE("Error in vkNeedsFramePacer: %s", exception.what());
+        return JNI_FALSE;
+    }
+}
+
 JNIEXPORT jlong JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_vkFrameWaitNanos(
     JNIEnv* env,
     jclass obj

@@ -3,14 +3,17 @@ package com.swordfish.libretrodroid
 import android.content.Context
 import android.graphics.RectF
 import android.hardware.display.DisplayManager
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.Looper
 import android.util.Log
 import android.view.Choreographer
 import android.view.Display
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import android.view.WindowManager
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.OnLifecycleEvent
@@ -124,6 +127,10 @@ class VulkanRetroView(
         )
     private val gameAspectRatioFlow = MutableStateFlow<Float?>(null)
     private var lifecycle: Lifecycle? = null
+    @Volatile
+    private var lastReportedRefreshRate: Float = DEFAULT_REFRESH_RATE
+    private var displayManager: DisplayManager? = null
+    private var displayListener: DisplayManager.DisplayListener? = null
 
     init {
         holder.addCallback(this)
@@ -138,6 +145,12 @@ class VulkanRetroView(
 
     @OnLifecycleEvent(Lifecycle.Event.ON_RESUME)
     fun onResume() {
+        registerDisplayListener()
+        queueRenderTask {
+            if (canUseCore()) {
+                syncRefreshRateIfChanged()
+            }
+        }
         lock.withLock {
             resumed = true
             lifecycleChanged = true
@@ -147,6 +160,7 @@ class VulkanRetroView(
 
     @OnLifecycleEvent(Lifecycle.Event.ON_PAUSE)
     fun onPause() {
+        unregisterDisplayListener()
         lock.withLock {
             resumed = false
             lifecycleChanged = true
@@ -156,6 +170,7 @@ class VulkanRetroView(
 
     @OnLifecycleEvent(Lifecycle.Event.ON_DESTROY)
     fun onDestroy() {
+        runCatching { unregisterDisplayListener() }
         val thread = lock.withLock {
             destroyRequested = true
             cancelRenderTasksLocked()
@@ -632,12 +647,16 @@ class VulkanRetroView(
 
                 val render = lock.withLock { resumed && swapchainReady }
                 if (render) {
-                    val pacer = if (LibretroDroid.vkMailboxActive()) vsyncSource() else null
+                    val needsPacer = LibretroDroid.vkNeedsFramePacer()
+                    val pacer = if (needsPacer) vsyncSource() else null
                     val tick = if (pacer != null) armVsync(pacer) else 0L
                     val result = renderFrame()
-                    if (pacer != null) {
+                    val canPace = result != FRAME_LOST && result != FRAME_BOOT_TIMEOUT && result != FRAME_PARKED
+                    if (canPace && pacer != null) {
                         waitForVsync(tick)
-                    } else if (result == FRAME_NONE) {
+                    } else if (result == FRAME_SKIPPED) {
+                        vsyncSource()?.let { waitForVsync(armVsync(it)) } ?: waitForNextFrame()
+                    } else if (canPace && (result == FRAME_NONE || needsPacer)) {
                         waitForNextFrame()
                     }
                 }
@@ -776,6 +795,8 @@ class VulkanRetroView(
     }
 
     private fun createCore() {
+        val initialRefreshRate = getDefaultRefreshRate()
+        lastReportedRefreshRate = initialRefreshRate
         LibretroDroid.create(
             VULKAN_GLES_VERSION,
             data.coreFilePath,
@@ -783,7 +804,7 @@ class VulkanRetroView(
             data.savesDirectory,
             data.variables,
             ShaderConfigMapper.build(shader),
-            defaultRefreshRate(),
+            initialRefreshRate,
             data.preferLowLatencyAudio,
             data.gameVirtualFiles.isNotEmpty(),
             data.enableMicrophone,
@@ -861,12 +882,77 @@ class VulkanRetroView(
     }
 
     @Suppress("DEPRECATION")
-    private fun defaultRefreshRate(): Float {
+    private fun getDefaultRefreshRate(): Float {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            runCatching { context.display?.refreshRate }
+                .getOrNull()
+                ?.takeIf { it > 0f }
+                ?.let { return it }
+        }
         val displayManager = context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
-        return displayManager?.getDisplay(Display.DEFAULT_DISPLAY)
+        displayManager?.getDisplay(Display.DEFAULT_DISPLAY)
+            ?.refreshRate
+            ?.takeIf { it > 0f }
+            ?.let { return it }
+        return (context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager)
+            ?.defaultDisplay
             ?.refreshRate
             ?.takeIf { it > 0f }
             ?: DEFAULT_REFRESH_RATE
+    }
+
+    private fun registerDisplayListener() {
+        if (displayListener != null) return
+        val dm = context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager ?: return
+        val listener = object : DisplayManager.DisplayListener {
+            override fun onDisplayAdded(displayId: Int) = Unit
+            override fun onDisplayRemoved(displayId: Int) = Unit
+            override fun onDisplayChanged(displayId: Int) {
+                if (displayId == currentDisplayId()) {
+                    val updatedRate = dm.getDisplay(displayId)?.refreshRate
+                    if (updatedRate != null && kotlin.math.abs(updatedRate - lastReportedRefreshRate) <= 0.5f) {
+                        return
+                    }
+                    queueRenderTask {
+                        if (canUseCore()) {
+                            syncRefreshRateIfChanged(updatedRate)
+                        }
+                    }
+                }
+            }
+        }
+        dm.registerDisplayListener(listener, Handler(Looper.getMainLooper()))
+        displayManager = dm
+        displayListener = listener
+    }
+
+    private fun unregisterDisplayListener() {
+        displayListener?.let { listener ->
+            displayManager?.unregisterDisplayListener(listener)
+        }
+        displayListener = null
+        displayManager = null
+    }
+
+    @Suppress("DEPRECATION")
+    private fun currentDisplayId(): Int {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            runCatching { context.display?.displayId }
+                .getOrNull()
+                ?.let { return it }
+        }
+        return (context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager)
+            ?.defaultDisplay
+            ?.displayId
+            ?: Display.DEFAULT_DISPLAY
+    }
+
+    private fun syncRefreshRateIfChanged(reportedRefreshRate: Float? = null) {
+        val currentRefreshRate = reportedRefreshRate?.takeIf { it > 0f } ?: getDefaultRefreshRate()
+        if (currentRefreshRate > 0f && kotlin.math.abs(currentRefreshRate - lastReportedRefreshRate) > 0.5f) {
+            lastReportedRefreshRate = currentRefreshRate
+            LibretroDroid.updateRefreshRate(currentRefreshRate)
+        }
     }
 
     private fun renderFrame(): Int {

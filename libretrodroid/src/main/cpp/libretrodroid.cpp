@@ -365,6 +365,9 @@ bool LibretroDroid::unserializeState(int8_t *data, size_t size) {
         hasRewindStates.store(false, std::memory_order_release);
         rewindBufferUsage.store(0.0f, std::memory_order_release);
         dirtyVideo = true;
+        if (fpsSync) {
+            fpsSync->reset();
+        }
         if (audio) {
             audio->setMuted(false);
         }
@@ -891,6 +894,18 @@ int64_t LibretroDroid::vulkanFrameWaitNanos() {
     return static_cast<int64_t>(fpsSync->secondsUntilNextFrame() * 1e9);
 }
 
+bool LibretroDroid::vulkanNeedsVsyncPacer() {
+    std::lock_guard<std::mutex> lock(coreLock);
+    VkLockOrder::ScopedCoreLock coreLockMark(graphicsApi == GraphicsApi::VULKAN);
+    if (graphicsApi != GraphicsApi::VULKAN || !fpsSync) {
+        return false;
+    }
+    if (vkBootWaitStarted && vkCoreBootState != nullptr) {
+        return false;
+    }
+    return !fpsSync->isUsingVSync();
+}
+
 bool LibretroDroid::stepFrame() {
     std::lock_guard<std::mutex> lock(coreLock);
     VkLockOrder::ScopedCoreLock coreLockMark(graphicsApi == GraphicsApi::VULKAN);
@@ -1217,6 +1232,9 @@ void LibretroDroid::clearRewindBuffer() {
     rewinding.store(false, std::memory_order_release);
     hasRewindStates.store(false, std::memory_order_release);
     rewindBufferUsage.store(0.0f, std::memory_order_release);
+    if (fpsSync) {
+        fpsSync->reset();
+    }
     if (audio) {
         audio->setMuted(false);
     }
@@ -1322,6 +1340,9 @@ void LibretroDroid::reset() {
     rewinding.store(false, std::memory_order_release);
     hasRewindStates.store(false, std::memory_order_release);
     rewindBufferUsage.store(0.0f, std::memory_order_release);
+    if (fpsSync) {
+        fpsSync->reset();
+    }
     if (audio) {
         audio->setMuted(false);
     }

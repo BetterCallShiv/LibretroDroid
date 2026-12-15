@@ -110,6 +110,7 @@ public:
     void resume();
     void step();
     int64_t vulkanFrameWaitNanos();
+    bool vulkanNeedsVsyncPacer();
     bool stepFrame();
     void pause();
     void destroy();
