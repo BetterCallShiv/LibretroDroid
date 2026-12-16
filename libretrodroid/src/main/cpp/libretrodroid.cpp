@@ -1563,31 +1563,50 @@ bool LibretroDroid::vulkanCoreBootingLocked() {
     if (vkCoreBootState == nullptr) {
         return false;
     }
+    auto finishBoot = [&](int finishedState) {
+        if (vkBootWaitStarted) {
+            long long elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - vkBootWaitStart
+            ).count();
+            VKLOGI("boot: core boot finished (state %d) after %lld ms, starting retro_run", finishedState, elapsedMs);
+            if (fpsSync) {
+                fpsSync->reset();
+            }
+        } else {
+            VKLOGI("boot: core boot already finished (state %d), no wait", finishedState);
+        }
+        vkCoreBootState = nullptr;
+        vkBootWaitStarted = false;
+    };
+
     int state = vkCoreBootState();
     auto now = std::chrono::steady_clock::now();
     long long waitedMs = vkBootWaitStarted
         ? std::chrono::duration_cast<std::chrono::milliseconds>(now - vkBootWaitStart).count()
         : 0;
     if (state != CORE_BOOT_STATE_BOOTING) {
-        if (vkBootWaitStarted) {
-            VKLOGI("boot: core boot finished (state %d) after %lld ms, starting retro_run", state, waitedMs);
-        } else {
-            VKLOGI("boot: core boot already finished (state %d), no wait", state);
-        }
-        vkCoreBootState = nullptr;
+        finishBoot(state);
         return false;
     }
     if (!vkBootWaitStarted) {
         vkBootWaitStarted = true;
         vkBootWaitStart = now;
-        VKLOGI("boot: core still booting, holding retro_run until the boot finishes (max %lld ms)", CORE_BOOT_WAIT_MS);
-        return true;
-    }
-    if (waitedMs >= CORE_BOOT_WAIT_MS) {
+        VKLOGI("boot: core still booting, pumping retro_run until the boot finishes (max %lld ms)", CORE_BOOT_WAIT_MS);
+    } else if (waitedMs >= CORE_BOOT_WAIT_MS) {
         VKLOGE("boot: core still booting after %lld ms, giving up -> ERROR_VULKAN_INIT", waitedMs);
         vkCoreBootState = nullptr;
+        vkBootWaitStarted = false;
         vkBootTimedOut = true;
         vkBootTimeoutPending.store(true, std::memory_order_release);
+        return true;
+    }
+
+    runVulkanCoreFrame(false);
+    if (vkCoreBootState != nullptr) {
+        int postState = vkCoreBootState();
+        if (postState != CORE_BOOT_STATE_BOOTING) {
+            finishBoot(postState);
+        }
     }
     return true;
 }
