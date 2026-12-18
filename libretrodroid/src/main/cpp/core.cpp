@@ -273,9 +273,11 @@ Core::Core(const std::string& soCorePath) {
 }
 
 void* get_symbol(void* handle, const char* symbol) {
+    ::dlerror();
     void* result = dlsym(handle, symbol);
     if (!result) {
-        LOGE("Cannot get symbol %s... Quitting", symbol);
+        const char* err = ::dlerror();
+        LOGE("Cannot get symbol %s (%s)... Quitting", symbol, err ? err : "unknown error");
         throw std::runtime_error("Missing libretro core symbol");
     }
     return result;
@@ -289,9 +291,11 @@ void* Core::findSymbol(const char* symbol) const {
 }
 
 void Core::open(const std::string& soCorePath) {
+    ::dlerror();
     libHandle = dlopen(soCorePath.c_str(), RTLD_LOCAL | RTLD_LAZY);
     if (!libHandle) {
-        LOGE("Cannot dlopen library, closing");
+        const char* err = ::dlerror();
+        LOGE("Cannot dlopen library %s: %s", soCorePath.c_str(), err ? err : "unknown error");
         throw std::runtime_error("Cannot dlopen library");
     }
     retro_cheat_reset = (void (*)()) get_symbol(libHandle, "retro_cheat_reset");

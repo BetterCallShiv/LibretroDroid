@@ -29,12 +29,11 @@
 namespace libretrodroid {
 
 const char *VFS::path(struct retro_vfs_file_handle* stream) {
-    LOGV("VFS Calling path");
     return retro_vfs_file_get_path_impl(stream);
 }
 
 struct retro_vfs_file_handle* VFS::open(const char* path, unsigned int mode, unsigned int hints) {
-    LOGV("VFS Calling open: %s %i", path, mode);
+    LOGV("VFS Calling open: %s %i", path ? path : "(null)", mode);
     auto result = VFS::getInstance().virtualOpen(path, mode, hints);
     if (result != nullptr) {
         return result;
@@ -54,27 +53,22 @@ int64_t VFS::size(struct retro_vfs_file_handle *stream) {
 }
 
 int64_t VFS::tell(struct retro_vfs_file_handle *stream) {
-    LOGV("VFS Calling tell");
     return retro_vfs_file_tell_impl(stream);
 }
 
 int64_t VFS::seek(struct retro_vfs_file_handle *stream, int64_t offset, int seek_position) {
-    LOGV("VFS Calling seek");
     return retro_vfs_file_seek_impl(stream, offset, seek_position);
 }
 
 int64_t VFS::read(struct retro_vfs_file_handle *stream, void *s, uint64_t len) {
-    LOGV("VFS Calling read");
     return retro_vfs_file_read_impl(stream, s, len);
 }
 
 int64_t VFS::write(struct retro_vfs_file_handle *stream, const void *s, uint64_t len) {
-    LOGV("VFS Calling write");
     return retro_vfs_file_write_impl(stream, s, len);
 }
 
 int VFS::flush(struct retro_vfs_file_handle *stream) {
-    LOGV("VFS Calling flush");
     return retro_vfs_file_flush_impl(stream);
 }
 
@@ -94,7 +88,7 @@ int64_t VFS::truncate(struct retro_vfs_file_handle* stream, int64_t length) {
 }
 
 int VFS::stat(const char *path, int32_t *size) {
-    LOGV("VFS Calling stat: %s", path);
+    LOGV("VFS Calling stat: %s", path ? path : "(null)");
 
     int64_t virtualSize = 0;
     int virtualResult = VFS::getInstance().virtualStat(path, &virtualSize);
@@ -109,27 +103,24 @@ int VFS::stat(const char *path, int32_t *size) {
 }
 
 int VFS::mkdir(const char *dir) {
-    LOGV("VFS Calling mkdir: %s", dir);
+    LOGV("VFS Calling mkdir: %s", dir ? dir : "(null)");
     return retro_vfs_mkdir_impl(dir);
 }
 
 struct retro_vfs_dir_handle* VFS::opendir(const char *dir, bool include_hidden) {
-    LOGV("VFS Calling opendir: %s", dir);
+    LOGV("VFS Calling opendir: %s", dir ? dir : "(null)");
     return retro_vfs_opendir_impl(dir, include_hidden);
 }
 
 bool VFS::readdir(struct retro_vfs_dir_handle *dirstream) {
-    LOGV("VFS Calling readdir");
     return retro_vfs_readdir_impl(dirstream);
 }
 
 const char* VFS::direntGetName(struct retro_vfs_dir_handle *dirstream) {
-    LOGV("VFS Calling dirent_get_name");
     return retro_vfs_dirent_get_name_impl(dirstream);
 }
 
 bool VFS::direntIsDir(struct retro_vfs_dir_handle *dirstream) {
-    LOGV("VFS Calling dirent_is_dir");
     return retro_vfs_dirent_is_dir_impl(dirstream);
 }
 
@@ -139,7 +130,7 @@ int VFS::closedir(struct retro_vfs_dir_handle *dirstream) {
 }
 
 int VFS::stat64(const char *path, int64_t *size) {
-    LOGV("VFS Calling stat_64: %s", path);
+    LOGV("VFS Calling stat_64: %s", path ? path : "(null)");
 
     int virtualResult = VFS::getInstance().virtualStat(path, size);
     if (virtualResult != 0) {
@@ -238,7 +229,7 @@ void VFS::unregisterTempFile(const std::string& virtualPath) {
 }
 
 struct retro_vfs_file_handle* VFS::virtualOpen(const char *path, unsigned int mode, unsigned int hints) {
-    LOGV("VFS Calling open: %s %i", path, mode);
+    LOGV("VFS Calling open: %s %i", path ? path : "(null)", mode);
 
     std::lock_guard<std::mutex> lock(filesMutex);
     VFSFile* virtualFile = findVirtualFileLocked(path);

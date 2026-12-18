@@ -65,7 +65,7 @@ void LibretroDroid::callback_hw_video_refresh(
     unsigned height,
     size_t pitch
 ) {
-    LOGD("hw video refresh callback called %i %i", width, height);
+    LOGV("hw video refresh callback called %i %i", width, height);
     LibretroDroid::getInstance().handleVideoRefresh(data, width, height, pitch);
 }
 
@@ -289,6 +289,7 @@ std::vector<Variable> LibretroDroid::probeVariables(
             vars = Environment::getInstance().getVariables();
         }
         cleanup();
+        LOGD("probeVariables: probed %zu variables from %s", vars.size(), soFilePath.c_str());
         return vars;
     } catch (std::exception& e) {
         LOGE("probeVariables failed for %s: %s", soFilePath.c_str(), e.what());
@@ -499,7 +500,7 @@ void LibretroDroid::onMotionEvent(
     float xAxis,
     float yAxis
 ) {
-    LOGD("Received motion event: %d %.2f, %.2f", source, xAxis, yAxis);
+    LOGV("Received motion event: %d %.2f, %.2f", source, xAxis, yAxis);
     std::lock_guard<std::mutex> lock(inputMutex);
     if (input) {
         input->onMotionEvent(port, source, xAxis, yAxis);
@@ -507,7 +508,7 @@ void LibretroDroid::onMotionEvent(
 }
 
 void LibretroDroid::onTouchEvent(float xAxis, float yAxis) {
-    LOGD("Received touch event: %.2f, %.2f", xAxis, yAxis);
+    LOGV("Received touch event: %.2f, %.2f", xAxis, yAxis);
     if (graphicsApi == GraphicsApi::VULKAN) {
         std::unique_lock<std::mutex> lock(coreLock, std::try_to_lock);
         if (!lock.owns_lock()) {
@@ -533,7 +534,7 @@ void LibretroDroid::onTouchEvent(float xAxis, float yAxis) {
 }
 
 void LibretroDroid::onKeyEvent(unsigned int port, int action, int keyCode) {
-    LOGD("Received key event with action (%d) and keycode (%d)", action, keyCode);
+    LOGV("Received key event with action (%d) and keycode (%d)", action, keyCode);
     std::lock_guard<std::mutex> lock(inputMutex);
     if (input) {
         input->onKeyEvent(port, action, keyCode);
@@ -835,6 +836,8 @@ void LibretroDroid::destroy() {
             teardownDone.notify_all();
         }
     }
+
+    NativeLog::flush();
 }
 
 void LibretroDroid::resume() {
@@ -922,7 +925,7 @@ bool LibretroDroid::stepFrame() {
         return false;
     }
 
-    LOGD("Stepping into retro_run()");
+    LOGV("Stepping into retro_run()");
 
     unsigned frames = 1;
     if (fpsSync) {

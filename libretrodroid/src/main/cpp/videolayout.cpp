@@ -303,7 +303,7 @@ std::pair<float, float> VideoLayout::getRelativePosition(float touchX, float tou
     float relativeX = cropLeft + ((touchX - xMin) / (xMax - xMin)) * (1.0F - cropLeft - cropRight);
     float relativeY = cropTop + ((touchY - yMin) / (yMax - yMin)) * (1.0F - cropTop - cropBottom);
 
-    LOGD("Computed relative touch position: %.2f, %.2f", relativeX, relativeY);
+    LOGV("Computed relative touch position: %.2f, %.2f", relativeX, relativeY);
 
     return {relativeX, relativeY};
 }

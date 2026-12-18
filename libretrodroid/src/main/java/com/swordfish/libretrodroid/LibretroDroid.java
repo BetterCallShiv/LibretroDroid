@@ -111,6 +111,45 @@ public class LibretroDroid {
     public static final int GRAPHICS_API_OPENGL = 0;
     public static final int GRAPHICS_API_VULKAN = 1;
 
+    private static volatile boolean nativeFileLoggingEnabled = false;
+    private static volatile boolean debugLoggingEnabled = false;
+
+    public static synchronized void configureLogging(
+        String logFilePath,
+        boolean debugLoggingEnabled,
+        boolean traceLoggingEnabled,
+        boolean glesLoggingEnabled
+    ) {
+        LibretroDroid.debugLoggingEnabled = debugLoggingEnabled || traceLoggingEnabled;
+        if (logFilePath == null || logFilePath.isEmpty()) {
+            LibretroDroid.nativeFileLoggingEnabled = false;
+        }
+        LibretroDroid.nativeFileLoggingEnabled = nativeConfigureLogging(
+            logFilePath,
+            debugLoggingEnabled,
+            traceLoggingEnabled,
+            glesLoggingEnabled
+        );
+    }
+
+    public static boolean isNativeFileLoggingEnabled() {
+        return nativeFileLoggingEnabled;
+    }
+
+    public static boolean isDebugLoggingEnabled() {
+        return debugLoggingEnabled;
+    }
+
+    private static native boolean nativeConfigureLogging(
+        String logFilePath,
+        boolean debugLoggingEnabled,
+        boolean traceLoggingEnabled,
+        boolean glesLoggingEnabled
+    );
+
+    public static native void appendNativeLog(int priority, String tag, String message);
+    public static native void flushLogs();
+
     public static native void setDeviceGLESVersion(int majorVersion, int minorVersion);
 
     public static void create(

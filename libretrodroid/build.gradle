@@ -60,8 +60,14 @@ android {
 publishing {
     publications {
         release(MavenPublication) {
-            groupId = 'com.swordfish'
-            artifactId = 'libretrodroid'
+            def requestedGroup = findProperty('pubGroup')?.toString()?.trim()
+            def requestedArtifact = findProperty('pubArtifact')?.toString()?.trim()
+            def requestedVersion = findProperty('pubVersion')?.toString()?.trim()
+            groupId = requestedGroup ?: 'com.swordfish'
+            artifactId = requestedArtifact ?: 'libretrodroid'
+            if (requestedVersion) {
+                version = requestedVersion
+            }
             afterEvaluate {
                 from components.release
             }

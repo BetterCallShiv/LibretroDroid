@@ -20,70 +20,77 @@
 
 #define MODULE_NAME "libretrodroid"
 
-#define VERBOSE_LOGGING false
-#define GLES_LOGGING false
-
-#if GLES_LOGGING
-#include <EGL/egl.h>
-#include <GLES3/gl32.h>
-#endif
-
 #include <android/log.h>
+#include <atomic>
+#include <cstdarg>
+#include <string>
 
-#if VERBOSE_LOGGING
+namespace libretrodroid {
 
-#define LOGV(...) __android_log_print(ANDROID_LOG_VERBOSE, MODULE_NAME, __VA_ARGS__)
-#define LOGD(...) __android_log_print(ANDROID_LOG_DEBUG, MODULE_NAME, __VA_ARGS__)
-#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, MODULE_NAME, __VA_ARGS__)
-#define LOGW(...) __android_log_print(ANDROID_LOG_WARN, MODULE_NAME, __VA_ARGS__)
-#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, MODULE_NAME, __VA_ARGS__)
-#define LOGF(...) __android_log_print(ANDROID_LOG_FATAL, MODULE_NAME, __VA_ARGS__)
+namespace NativeLog {
 
-#else
-
-#define LOGV(...)
-#define LOGD(...)
-#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, MODULE_NAME, __VA_ARGS__)
-#define LOGW(...) __android_log_print(ANDROID_LOG_WARN, MODULE_NAME, __VA_ARGS__)
-#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, MODULE_NAME, __VA_ARGS__)
-#define LOGF(...) __android_log_print(ANDROID_LOG_FATAL, MODULE_NAME, __VA_ARGS__)
-
-#endif
-
-#if GLES_LOGGING
-
-static void MessageCallback(
-    GLenum source,
-    GLenum type,
-    GLuint id,
-    GLenum severity,
-    GLsizei length,
-    const GLchar* message,
-    const void* userParam
-) {
-    if (type == GL_DEBUG_TYPE_ERROR) {
-        LOGE("GL CALLBACK: \"** GL ERROR **\" type = 0x%x, severity = 0x%x, message = %s\n",
-             type,
-             severity,
-             message);
-    }
+namespace detail {
+inline std::atomic<bool> debugEnabled { false };
+inline std::atomic<bool> verboseEnabled { false };
+inline std::atomic<bool> glesDebugEnabled { false };
+inline std::atomic<bool> fileLoggingEnabled { false };
 }
 
-static bool initializeGLESLogCallbackIfNeeded() {
-    auto debugCallback = (void (*)(void *, void *)) eglGetProcAddress("glDebugMessageCallback");
-    if (debugCallback) {
-        glEnable(GL_DEBUG_OUTPUT);
-        debugCallback((void*) MessageCallback, nullptr);
-    }
-    return true;
+inline bool isDebugEnabled() {
+    return detail::debugEnabled.load(std::memory_order_relaxed);
 }
 
-#else
-
-static bool initializeGLESLogCallbackIfNeeded() {
-    return false;
+inline bool isVerboseEnabled() {
+    return detail::verboseEnabled.load(std::memory_order_relaxed);
 }
 
-#endif
+inline bool isGlesDebugEnabled() {
+    return detail::glesDebugEnabled.load(std::memory_order_relaxed);
+}
+
+inline bool isFileLoggingEnabled() {
+    return detail::fileLoggingEnabled.load(std::memory_order_relaxed);
+}
+
+void configure(
+    const std::string& logFilePath,
+    bool debugEnabled,
+    bool verboseEnabled,
+    bool glesDebugEnabled
+);
+
+void flush();
+
+void logWrite(int priority, const char* tag, const char* message);
+
+void appendToFile(int priority, const char* tag, const char* message);
+
+void logVPrint(int priority, const char* tag, const char* fmt, va_list args);
+
+void logPrint(int priority, const char* tag, const char* fmt, ...)
+    __attribute__((format(printf, 3, 4)));
+
+}
+
+bool initializeGLESLogCallbackIfNeeded();
+
+}
+
+#define LOGV(...) do { \
+    if (::libretrodroid::NativeLog::isVerboseEnabled()) { \
+        ::libretrodroid::NativeLog::logPrint(ANDROID_LOG_VERBOSE, MODULE_NAME, __VA_ARGS__); \
+    } \
+} while (0)
+
+#define LOGD(...) do { \
+    if (::libretrodroid::NativeLog::isDebugEnabled()) { \
+        ::libretrodroid::NativeLog::logPrint(ANDROID_LOG_DEBUG, MODULE_NAME, __VA_ARGS__); \
+    } \
+} while (0)
+
+#define LOGI(...) ::libretrodroid::NativeLog::logPrint(ANDROID_LOG_INFO, MODULE_NAME, __VA_ARGS__)
+#define LOGW(...) ::libretrodroid::NativeLog::logPrint(ANDROID_LOG_WARN, MODULE_NAME, __VA_ARGS__)
+#define LOGE(...) ::libretrodroid::NativeLog::logPrint(ANDROID_LOG_ERROR, MODULE_NAME, __VA_ARGS__)
+#define LOGF(...) ::libretrodroid::NativeLog::logPrint(ANDROID_LOG_FATAL, MODULE_NAME, __VA_ARGS__)
 
 #endif //LIBRETRODROID_LOG_H

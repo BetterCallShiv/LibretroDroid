@@ -26,7 +26,6 @@ import android.opengl.GLSurfaceView
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
-import android.util.Log
 import android.view.Display
 import android.view.InputDevice
 import android.view.KeyEvent
@@ -726,6 +725,7 @@ class GLRetroView(
             if (isAborted) return
             block()
         } catch (e: RetroException) {
+            LrdLog.e(TAG_LOG, "RetroException in GLRetroView (errorCode=${e.errorCode})", e)
             isAborted = true
             cancelPendingTasks(pendingActiveGLTasks)
             cancelPendingTasks(pendingEmulationTasks)
@@ -733,7 +733,7 @@ class GLRetroView(
                 retroGLIssuesErrors.emit(e.errorCode)
             }
         } catch (e: Exception) {
-            Log.e(TAG_LOG, "Error in GLRetroView", e)
+            LrdLog.e(TAG_LOG, "Error in GLRetroView", e)
             GlobalScope.launch {
                 retroGLIssuesErrors.emit(LibretroDroid.ERROR_GENERIC)
             }

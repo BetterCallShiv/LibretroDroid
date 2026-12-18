@@ -1777,6 +1777,46 @@ JNIEXPORT jboolean JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_awaitT
     }
 }
 
+JNIEXPORT jboolean JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_nativeConfigureLogging(
+    JNIEnv* env,
+    jclass obj,
+    jstring logFilePath,
+    jboolean debugLoggingEnabled,
+    jboolean traceLoggingEnabled,
+    jboolean glesLoggingEnabled
+) {
+    std::string path = logFilePath != nullptr ? JniString(env, logFilePath).stdString() : std::string();
+    NativeLog::configure(
+        path,
+        debugLoggingEnabled == JNI_TRUE,
+        traceLoggingEnabled == JNI_TRUE,
+        glesLoggingEnabled == JNI_TRUE
+    );
+    return NativeLog::isFileLoggingEnabled() ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_appendNativeLog(
+    JNIEnv* env,
+    jclass obj,
+    jint priority,
+    jstring tag,
+    jstring message
+) {
+    if (!NativeLog::isFileLoggingEnabled() || message == nullptr) {
+        return;
+    }
+    std::string tagStr = tag != nullptr ? JniString(env, tag).stdString() : std::string(MODULE_NAME);
+    std::string msgStr = JniString(env, message).stdString();
+    NativeLog::appendToFile(static_cast<int>(priority), tagStr.c_str(), msgStr.c_str());
+}
+
+JNIEXPORT void JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_flushLogs(
+    JNIEnv* env,
+    jclass obj
+) {
+    NativeLog::flush();
+}
+
 }
 
 }

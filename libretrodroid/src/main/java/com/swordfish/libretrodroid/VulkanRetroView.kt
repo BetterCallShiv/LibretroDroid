@@ -7,7 +7,6 @@ import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
-import android.util.Log
 import android.view.Choreographer
 import android.view.Display
 import android.view.Surface
@@ -59,7 +58,7 @@ class VulkanRetroView(
             try {
                 runnable.run()
             } catch (e: Exception) {
-                Log.e(TAG_LOG, "Render task failed", e)
+                LrdLog.e(TAG_LOG, "Render task failed", e)
             } finally {
                 state.set(TASK_DONE)
                 done.countDown()
@@ -180,7 +179,7 @@ class VulkanRetroView(
         if (thread != null && thread !== Thread.currentThread()) {
             thread.join(DESTROY_TIMEOUT_MS)
             if (thread.isAlive) {
-                Log.w(TAG_LOG, "RetroVkThread did not stop within $DESTROY_TIMEOUT_MS ms")
+                LrdLog.w(TAG_LOG, "RetroVkThread did not stop within $DESTROY_TIMEOUT_MS ms")
             }
         }
         lifecycle = null
@@ -203,7 +202,7 @@ class VulkanRetroView(
             LibretroDroid.vkWindowGone()
         }
         if (!done.await(SURFACE_DESTROYED_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
-            Log.w(TAG_LOG, "surfaceDestroyed: window not released within $SURFACE_DESTROYED_TIMEOUT_MS ms")
+            LrdLog.w(TAG_LOG, "surfaceDestroyed: window not released within $SURFACE_DESTROYED_TIMEOUT_MS ms")
         }
     }
 
@@ -312,7 +311,7 @@ class VulkanRetroView(
             if (canUseCore()) {
                 r.run()
             } else {
-                Log.w(TAG_LOG, "Render event skipped: no active Vulkan session")
+                LrdLog.w(TAG_LOG, "Render event skipped: no active Vulkan session")
             }
         }
         if (!queued) {
@@ -368,7 +367,7 @@ class VulkanRetroView(
         if (!nativeEnabled) {
             return ByteArray(0)
         }
-        Log.w(TAG_LOG, "serializeStateIfReady: render thread busy for $timeoutMs ms, serializing on the caller thread")
+        LrdLog.w(TAG_LOG, "serializeStateIfReady: render thread busy for $timeoutMs ms, serializing on the caller thread")
         return LibretroDroid.serializeState()
     }
 
@@ -662,15 +661,15 @@ class VulkanRetroView(
                 }
             }
         } catch (e: Exception) {
-            Log.e(TAG_LOG, "RetroVkThread failed", e)
+            LrdLog.e(TAG_LOG, "RetroVkThread failed", e)
         } finally {
             if (nativeEnabled) {
                 if (coreCreateAttempted) {
                     runCatching { LibretroDroid.destroy() }
-                        .onFailure { Log.e(TAG_LOG, "destroy failed", it) }
+                        .onFailure { LrdLog.e(TAG_LOG, "destroy failed", it) }
                 }
                 runCatching { LibretroDroid.vkReleaseContext() }
-                    .onFailure { Log.e(TAG_LOG, "vkReleaseContext failed", it) }
+                    .onFailure { LrdLog.e(TAG_LOG, "vkReleaseContext failed", it) }
             }
             nativeEnabled = false
             swapchainReady = false
@@ -692,9 +691,9 @@ class VulkanRetroView(
         if (tryCreateCore()) {
             return
         }
-        Log.w(TAG_LOG, "Previous Vulkan session still open, waiting up to $TEARDOWN_TIMEOUT_MS ms")
+        LrdLog.w(TAG_LOG, "Previous Vulkan session still open, waiting up to $TEARDOWN_TIMEOUT_MS ms")
         if (!LibretroDroid.awaitTeardown(TEARDOWN_TIMEOUT_MS)) {
-            Log.e(TAG_LOG, "Previous Vulkan session not torn down within $TEARDOWN_TIMEOUT_MS ms")
+            LrdLog.e(TAG_LOG, "Previous Vulkan session not torn down within $TEARDOWN_TIMEOUT_MS ms")
             abort(LibretroDroid.ERROR_GENERIC)
             return
         }
@@ -702,7 +701,7 @@ class VulkanRetroView(
             return
         }
         if (!tryCreateCore()) {
-            Log.e(TAG_LOG, "Vulkan session still pending after the teardown latch opened")
+            LrdLog.e(TAG_LOG, "Vulkan session still pending after the teardown latch opened")
             abort(LibretroDroid.ERROR_GENERIC)
         }
     }
@@ -718,7 +717,7 @@ class VulkanRetroView(
             coreCreateAttempted = true
             abort(e.errorCode)
         } catch (e: Exception) {
-            Log.e(TAG_LOG, "Error in VulkanRetroView", e)
+            LrdLog.e(TAG_LOG, "Error in VulkanRetroView", e)
             nativeEnabled = true
             coreCreateAttempted = true
             abort(LibretroDroid.ERROR_GENERIC)
@@ -741,7 +740,7 @@ class VulkanRetroView(
                                 ATTACH_OK -> Unit
                                 ATTACH_CONTEXT_FAILED -> abort(LibretroDroid.ERROR_VULKAN_INIT)
                                 ATTACH_LOST -> reportSessionLost()
-                                else -> Log.e(TAG_LOG, "vkAttachWindow failed")
+                                else -> LrdLog.e(TAG_LOG, "vkAttachWindow failed")
                             }
                         }
                     }
@@ -857,7 +856,7 @@ class VulkanRetroView(
         } catch (e: RetroException) {
             abort(e.errorCode)
         } catch (e: Exception) {
-            Log.e(TAG_LOG, "Error in VulkanRetroView", e)
+            LrdLog.e(TAG_LOG, "Error in VulkanRetroView", e)
             abort(LibretroDroid.ERROR_GENERIC)
         }
     }
@@ -865,7 +864,7 @@ class VulkanRetroView(
     private fun abort(errorCode: Int) {
         aborted = true
         swapchainReady = false
-        Log.e(TAG_LOG, "Vulkan session stopped with error $errorCode")
+        LrdLog.e(TAG_LOG, "Vulkan session stopped with error $errorCode")
         retroErrors.tryEmit(errorCode)
     }
 
@@ -877,7 +876,7 @@ class VulkanRetroView(
         val reason = LibretroDroid.vkFailureReason() ?: "unknown"
         deviceLostReason = if (reason.startsWith(TIMEOUT_REASON_PREFIX)) DEVICE_LOST_REASON_TIMEOUT else DEVICE_LOST_REASON_LOST
         sessionLost = true
-        Log.e(TAG_LOG, "Vulkan session lost ($reason), stepping stopped, error ${LibretroDroid.ERROR_VULKAN_DEVICE_LOST}")
+        LrdLog.e(TAG_LOG, "Vulkan session lost ($reason), stepping stopped, error ${LibretroDroid.ERROR_VULKAN_DEVICE_LOST}")
         retroErrors.tryEmit(LibretroDroid.ERROR_VULKAN_DEVICE_LOST)
     }
 
@@ -967,7 +966,7 @@ class VulkanRetroView(
         }
         if (result == FRAME_PARKED) {
             swapchainReady = false
-            Log.w(TAG_LOG, "Vulkan presenter parked until the next surface change")
+            LrdLog.w(TAG_LOG, "Vulkan presenter parked until the next surface change")
         }
         if (result == FRAME_PRESENTED || result == FRAME_SKIPPED) {
             publishDisplayAspectRatio()
@@ -990,7 +989,7 @@ class VulkanRetroView(
                 try {
                     wakeUp.awaitNanos(nanos)
                 } catch (e: InterruptedException) {
-                    Log.w(TAG_LOG, "Frame wait interrupted", e)
+                    LrdLog.w(TAG_LOG, "Frame wait interrupted", e)
                 }
             }
         }
@@ -1012,7 +1011,7 @@ class VulkanRetroView(
         try {
             ready.await(VSYNC_START_TIMEOUT_MS, TimeUnit.MILLISECONDS)
         } catch (e: InterruptedException) {
-            Log.w(TAG_LOG, "Vsync source start interrupted", e)
+            LrdLog.w(TAG_LOG, "Vsync source start interrupted", e)
         }
         return vsyncChoreographer
     }
@@ -1040,7 +1039,7 @@ class VulkanRetroView(
                     remaining = wakeUp.awaitNanos(remaining)
                 }
             } catch (e: InterruptedException) {
-                Log.w(TAG_LOG, "Vsync wait interrupted", e)
+                LrdLog.w(TAG_LOG, "Vsync wait interrupted", e)
             }
         }
     }

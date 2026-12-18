@@ -63,7 +63,10 @@ void Environment::setGraphicsApi(GraphicsApi api) {
     negotiationInterface = nullptr;
     negotiationMaxVersion = 0;
     vulkanHwRenderInterface = nullptr;
-    vulkanEnvTrace.clear();
+    {
+        std::lock_guard<std::mutex> lock(vulkanEnvTraceMutex);
+        vulkanEnvTrace.clear();
+    }
     if (api == GraphicsApi::VULKAN) {
 #ifndef NDEBUG
         libretrodroid::VulkanProbeDebugHooks hooks = libretrodroid::VkProbe::debugHooks();
@@ -87,18 +90,26 @@ HwContextType Environment::getHwContextType() const {
     return useHWAcceleration ? HwContextType::OPENGL : HwContextType::NONE;
 }
 
-#ifndef NDEBUG
 void Environment::traceVulkanEnv(const char* fmt, ...) {
-    char line[256];
+#ifdef NDEBUG
+    if (!::libretrodroid::NativeLog::isDebugEnabled() &&
+        !::libretrodroid::NativeLog::isFileLoggingEnabled()) {
+        return;
+    }
+#endif
+    char line[256] {};
     va_list args;
     va_start(args, fmt);
-    vsnprintf(line, sizeof(line), fmt, args);
+    const int written = vsnprintf(line, sizeof(line), fmt, args);
     va_end(args);
+    if (written < 0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(vulkanEnvTraceMutex);
     if (vulkanEnvTrace.insert(line).second) {
         VKLOGI("env: %s", line);
     }
 }
-#endif
 
 bool Environment::environment_handle_set_hw_render_vulkan_mode(struct retro_hw_render_callback* hw_render_callback) {
     if (hw_render_callback == nullptr) {
@@ -232,7 +243,10 @@ void Environment::deinitialize() {
     negotiationInterface = nullptr;
     negotiationMaxVersion = 0;
     vulkanHwRenderInterface = nullptr;
-    vulkanEnvTrace.clear();
+    {
+        std::lock_guard<std::mutex> lock(vulkanEnvTraceMutex);
+        vulkanEnvTrace.clear();
+    }
     screenRotation = 0;
     screenRotationUpdated = false;
     useVirtualFileSystem = false;
@@ -318,7 +332,7 @@ bool Environment::environment_handle_get_variable(struct retro_variable* request
     if (requested == nullptr || requested->key == nullptr) {
         return false;
     }
-    LOGD("Variable requested %s", requested->key);
+    LOGV("Variable requested %s", requested->key);
     std::lock_guard<std::mutex> lock(variablesMutex);
     auto foundVariable = variables.find(std::string(requested->key));
 
@@ -468,19 +482,19 @@ void Environment::callback_retro_log(enum retro_log_level level, const char *fmt
     va_start(argptr, fmt);
 
     switch (level) {
-#if VERBOSE_LOGGING
         case RETRO_LOG_DEBUG:
-            __android_log_vprint(ANDROID_LOG_DEBUG, MODULE_NAME_CORE, fmt, argptr);
+            if (::libretrodroid::NativeLog::isDebugEnabled()) {
+                ::libretrodroid::NativeLog::logVPrint(ANDROID_LOG_DEBUG, MODULE_NAME_CORE, fmt, argptr);
+            }
             break;
-#endif
         case RETRO_LOG_INFO:
-            __android_log_vprint(ANDROID_LOG_INFO, MODULE_NAME_CORE, fmt, argptr);
+            ::libretrodroid::NativeLog::logVPrint(ANDROID_LOG_INFO, MODULE_NAME_CORE, fmt, argptr);
             break;
         case RETRO_LOG_WARN:
-            __android_log_vprint(ANDROID_LOG_WARN, MODULE_NAME_CORE, fmt, argptr);
+            ::libretrodroid::NativeLog::logVPrint(ANDROID_LOG_WARN, MODULE_NAME_CORE, fmt, argptr);
             break;
         case RETRO_LOG_ERROR:
-            __android_log_vprint(ANDROID_LOG_ERROR, MODULE_NAME_CORE, fmt, argptr);
+            ::libretrodroid::NativeLog::logVPrint(ANDROID_LOG_ERROR, MODULE_NAME_CORE, fmt, argptr);
             break;
         default:
             // Log nothing in here.
@@ -527,7 +541,7 @@ bool Environment::handle_callback_environment(unsigned cmd, void *data) {
             return false;
 
         case RETRO_ENVIRONMENT_GET_VARIABLE:
-            LOGD("Called RETRO_ENVIRONMENT_GET_VARIABLE");
+            LOGV("Called RETRO_ENVIRONMENT_GET_VARIABLE");
             return environment_handle_get_variable(static_cast<struct retro_variable*>(data));
 
         case RETRO_ENVIRONMENT_SET_VARIABLES:
@@ -536,7 +550,7 @@ bool Environment::handle_callback_environment(unsigned cmd, void *data) {
 
         case RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE: {
             std::lock_guard<std::mutex> lock(variablesMutex);
-            LOGD("Called RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE. Is dirty?: %d", dirtyVariables);
+            LOGV("Called RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE. Is dirty?: %d", dirtyVariables);
             *((bool*) data) = dirtyVariables;
             dirtyVariables = false;
             return true;
@@ -568,7 +582,7 @@ bool Environment::handle_callback_environment(unsigned cmd, void *data) {
                     static_cast<struct retro_hw_render_context_negotiation_interface*>(data)
                 );
             }
-            LOGD("callback environment has been called: %u", cmd);
+            LOGV("callback environment has been called: %u", cmd);
             return false;
 
         case RETRO_ENVIRONMENT_SET_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE:
@@ -577,7 +591,7 @@ bool Environment::handle_callback_environment(unsigned cmd, void *data) {
                     static_cast<const struct retro_hw_render_context_negotiation_interface*>(data)
                 );
             }
-            LOGD("callback environment has been called: %u", cmd);
+            LOGV("callback environment has been called: %u", cmd);
             return false;
 
         case RETRO_ENVIRONMENT_GET_HW_RENDER_INTERFACE:
@@ -593,7 +607,7 @@ bool Environment::handle_callback_environment(unsigned cmd, void *data) {
                 );
                 return true;
             }
-            LOGD("callback environment has been called: %u", cmd);
+            LOGV("callback environment has been called: %u", cmd);
             return false;
 
         case RETRO_ENVIRONMENT_GET_RUMBLE_INTERFACE:
@@ -739,7 +753,7 @@ bool Environment::handle_callback_environment(unsigned cmd, void *data) {
         }
 
         default:
-            LOGD("callback environment has been called: %u", cmd);
+            LOGV("callback environment has been called: %u", cmd);
             return false;
     }
 }

@@ -9,13 +9,13 @@
 #endif
 
 #include <vulkan/vulkan.h>
-#include <android/log.h>
+#include "../log.h"
 #include <cstdint>
 
 #define LIBRETRODROID_VK_TAG "LibretroDroid-VK"
-#define VKLOGI(...) __android_log_print(ANDROID_LOG_INFO, LIBRETRODROID_VK_TAG, __VA_ARGS__)
-#define VKLOGW(...) __android_log_print(ANDROID_LOG_WARN, LIBRETRODROID_VK_TAG, __VA_ARGS__)
-#define VKLOGE(...) __android_log_print(ANDROID_LOG_ERROR, LIBRETRODROID_VK_TAG, __VA_ARGS__)
+#define VKLOGI(...) ::libretrodroid::NativeLog::logPrint(ANDROID_LOG_INFO, LIBRETRODROID_VK_TAG, __VA_ARGS__)
+#define VKLOGW(...) ::libretrodroid::NativeLog::logPrint(ANDROID_LOG_WARN, LIBRETRODROID_VK_TAG, __VA_ARGS__)
+#define VKLOGE(...) ::libretrodroid::NativeLog::logPrint(ANDROID_LOG_ERROR, LIBRETRODROID_VK_TAG, __VA_ARGS__)
 
 namespace libretrodroid {
 

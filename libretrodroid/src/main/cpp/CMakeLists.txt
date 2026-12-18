@@ -130,6 +130,7 @@ add_library(libretrodroid SHARED
         libretrodroid.h
         libretrodroid.cpp
         log.h
+        log.cpp
         core.h
         core.cpp
         video.h

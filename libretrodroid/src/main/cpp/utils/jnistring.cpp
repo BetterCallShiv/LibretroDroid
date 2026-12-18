@@ -18,18 +18,22 @@
 #include "jnistring.h"
 
 JniString::JniString(JNIEnv *env, jstring javaString) :
-    env(env), javaString(javaString) {
-    nativeString = env->GetStringUTFChars(javaString, 0);
+    env(env), javaString(javaString), nativeString(nullptr) {
+    if (env != nullptr && javaString != nullptr) {
+        nativeString = env->GetStringUTFChars(javaString, 0);
+    }
 }
 
 JniString::~JniString() {
-    env->ReleaseStringUTFChars(javaString, nativeString);
+    if (env != nullptr && javaString != nullptr && nativeString != nullptr) {
+        env->ReleaseStringUTFChars(javaString, nativeString);
+    }
 }
 
 const char* JniString::cString() {
-    return strdup(nativeString);
+    return nativeString != nullptr ? strdup(nativeString) : nullptr;
 }
 
 std::string JniString::stdString() {
-    return std::string(nativeString);
+    return nativeString != nullptr ? std::string(nativeString) : std::string();
 }

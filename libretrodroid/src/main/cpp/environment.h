@@ -161,12 +161,7 @@ private:
     bool environment_handle_set_hw_render_vulkan_mode(struct retro_hw_render_callback* hw_render_callback);
     bool environment_handle_vulkan_negotiation_support(struct retro_hw_render_context_negotiation_interface* iface);
     bool environment_handle_set_vulkan_negotiation(const struct retro_hw_render_context_negotiation_interface* iface);
-#ifndef NDEBUG
-    void traceVulkanEnv(const char* fmt, ...);
-#else
-    template <typename... Args>
-    void traceVulkanEnv(const char*, Args...) {}
-#endif
+    void traceVulkanEnv(const char* fmt, ...) __attribute__((format(printf, 2, 3)));
     bool environment_handle_get_vfs_interface(struct retro_vfs_interface_info* vfs_interface_info);
     bool environment_handle_get_microphone_interface(struct retro_microphone_interface* microphone_interface);
 
@@ -198,6 +193,7 @@ private:
     const struct retro_hw_render_context_negotiation_interface* negotiationInterface = nullptr;
     unsigned negotiationMaxVersion = 0;
     const struct retro_hw_render_interface* vulkanHwRenderInterface = nullptr;
+    std::mutex vulkanEnvTraceMutex;
     std::unordered_set<std::string> vulkanEnvTrace;
 
     float screenRotation = 0;

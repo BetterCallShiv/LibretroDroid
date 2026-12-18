@@ -592,8 +592,6 @@ double Audio::computeDynamicBufferConversionFactor(double dt, bool freezeIntegra
 
     double finalAdjustment = proportionalAdjustment + integralAdjustment;
 
-    LOGD("Audio speed adjustments (p: %f) (i: %f)", proportionalAdjustment, integralAdjustment);
-
     return 1.0 - finalAdjustment;
 }
 
