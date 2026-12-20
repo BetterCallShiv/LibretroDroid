@@ -1037,6 +1037,12 @@ bool LibretroDroid::stepFrame() {
     hasRewindStates.store(rewindBuffer.canPop(), std::memory_order_release);
     rewindBufferUsage.store(rewindBuffer.getUsageRatio(), std::memory_order_release);
 
+    if (geometryUpdatesCarryTiming && Environment::getInstance().isGameGeometryUpdated()) {
+        struct retro_system_av_info av_info {};
+        core->retro_get_system_av_info(&av_info);
+        Environment::getInstance().handle_callback_environment(RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO, &av_info);
+    }
+
     if (Environment::getInstance().isSystemAVTimingUpdated()) {
         double newFps = Environment::getInstance().getSystemAVTimingFps();
         double newSampleRate = Environment::getInstance().getSystemAVTimingSampleRate();
@@ -1319,6 +1325,9 @@ int16_t LibretroDroid::handleSetInputState(
             vulkanHwRender->debugMarkInputRead();
         }
 #endif
+        if (buttonsReadAsAnalog && device == RETRO_DEVICE_ANALOG && index == RETRO_DEVICE_INDEX_ANALOG_BUTTON) {
+            return input->getInputState(port, RETRO_DEVICE_JOYPAD, 0, id) != 0 ? Input::MAX_RANGE_MOTION : 0;
+        }
         return input->getInputState(port, device, index, id);
     }
     return 0;
@@ -1416,7 +1425,21 @@ void LibretroDroid::clearRequiresVideoRefresh() {
     dirtyVideo = false;
 }
 
+namespace {
+
+const char* const DOLPHIN_LIBRARY_NAME = "dolphin-emu";
+const double DOLPHIN_MAX_FIELD_RATE = 60.0;
+
+}
+
 void LibretroDroid::afterGameLoad() {
+    struct retro_system_info identityInfo {};
+    core->retro_get_system_info(&identityInfo);
+    std::string identityName = identityInfo.library_name != nullptr ? identityInfo.library_name : "";
+    bool isDolphin = identityName == DOLPHIN_LIBRARY_NAME;
+    geometryUpdatesCarryTiming = isDolphin;
+    buttonsReadAsAnalog = isDolphin;
+
     struct retro_system_av_info system_av_info {};
     core->retro_get_system_av_info(&system_av_info);
     Environment::getInstance().clearSystemAVTimingUpdated();
@@ -1430,7 +1453,7 @@ void LibretroDroid::afterGameLoad() {
 
     audio = std::make_unique<Audio>(
         inputSampleRate,
-        currentContentFps,
+        geometryUpdatesCarryTiming ? std::min(currentContentFps, DOLPHIN_MAX_FIELD_RATE) : currentContentFps,
         preferLowLatencyAudio
     );
 
@@ -1440,9 +1463,6 @@ void LibretroDroid::afterGameLoad() {
     gameLoaded = true;
     RetroAchievementsManager::getInstance().onGameLoadedInCore();
 
-    struct retro_system_info identityInfo {};
-    core->retro_get_system_info(&identityInfo);
-    std::string identityName = identityInfo.library_name != nullptr ? identityInfo.library_name : "";
     std::string identityVersion = identityInfo.library_version != nullptr ? identityInfo.library_version : "";
     std::string identityPath = CoreIdentity::loadedLibraryPath(
         reinterpret_cast<const void*>(core->retro_get_system_info),

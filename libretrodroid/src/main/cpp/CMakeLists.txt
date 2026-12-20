@@ -56,6 +56,20 @@ set (LIBRETRO_COMMON
         libretro/libretro-common/time/rtime.c
 )
 
+set (ZSTD_DECODER
+        libretro/deps/zstd/common/debug.c
+        libretro/deps/zstd/common/entropy_common.c
+        libretro/deps/zstd/common/error_private.c
+        libretro/deps/zstd/common/fse_decompress.c
+        libretro/deps/zstd/common/xxhash.c
+        libretro/deps/zstd/common/zstd_common.c
+        libretro/deps/zstd/decompress/huf_decompress.c
+        libretro/deps/zstd/decompress/zstd_ddict.c
+        libretro/deps/zstd/decompress/zstd_decompress.c
+        libretro/deps/zstd/decompress/zstd_decompress_block.c
+)
+set_source_files_properties(${ZSTD_DECODER} PROPERTIES COMPILE_DEFINITIONS "ZSTD_DISABLE_ASM")
+
 file(GLOB_RECURSE RCHEEVOS_SRC
         rcheevos/src/api/*.c
         rcheevos/src/client/*.c
@@ -196,6 +210,8 @@ add_library(libretrodroid SHARED
         microphone/microphoneinterface.cpp
         retroachievements.h
         retroachievements.cpp
+        discimage.h
+        discimage.cpp
         sevenzip.h
         sevenzip.cpp
         vulkan/vkloader.h
@@ -215,6 +231,7 @@ add_library(libretrodroid SHARED
         vulkan/vkimmersive.h
         vulkan/vkimmersive.cpp
         ${LIBRETRO_COMMON}
+        ${ZSTD_DECODER}
         ${RCHEEVOS_SRC}
 )
 

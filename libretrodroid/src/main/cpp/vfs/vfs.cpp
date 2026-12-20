@@ -17,6 +17,7 @@
 
 #include "vfs.h"
 
+#include <fcntl.h>
 #include <unistd.h>
 #include <cstddef>
 #include <optional>
@@ -226,6 +227,17 @@ void VFS::unregisterTempFile(const std::string& virtualPath) {
             return;
         }
     }
+}
+
+int VFS::openReadOnlyFd(const std::string& path) {
+    {
+        std::lock_guard<std::mutex> lock(filesMutex);
+        VFSFile* virtualFile = findVirtualFileLocked(path.c_str());
+        if (virtualFile != nullptr) {
+            return dup(virtualFile->getFD());
+        }
+    }
+    return ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
 }
 
 struct retro_vfs_file_handle* VFS::virtualOpen(const char *path, unsigned int mode, unsigned int hints) {

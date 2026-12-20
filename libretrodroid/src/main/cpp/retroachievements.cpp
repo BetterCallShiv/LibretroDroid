@@ -1,4 +1,5 @@
 #include "retroachievements.h"
+#include "discimage.h"
 #include "log.h"
 #include "libretrodroid.h"
 #include "environment.h"
@@ -716,6 +717,57 @@ void ensureHashSupportInitialized() {
     });
 }
 
+static thread_local bool g_disc_image_failed = false;
+
+bool usesDiscImage(uint32_t consoleId) {
+    return consoleId == RC_CONSOLE_GAMECUBE || consoleId == RC_CONSOLE_WII;
+}
+
+void* discImageOpen(const char* path) {
+    auto image = DiscImage::open(path, [](const std::string& filePath) {
+        return VFS::getInstance().openReadOnlyFd(filePath);
+    });
+    return image.release();
+}
+
+void discImageSeek(void* fileHandle, int64_t offset, int origin) {
+    static_cast<DiscImage*>(fileHandle)->seek(offset, origin);
+}
+
+int64_t discImageTell(void* fileHandle) {
+    return static_cast<DiscImage*>(fileHandle)->tell();
+}
+
+size_t discImageRead(void* fileHandle, void* buffer, size_t requestedBytes) {
+    return static_cast<DiscImage*>(fileHandle)->read(buffer, requestedBytes);
+}
+
+void discImageClose(void* fileHandle) {
+    std::unique_ptr<DiscImage> image(static_cast<DiscImage*>(fileHandle));
+    if (image && image->hasFailed()) {
+        g_disc_image_failed = true;
+    }
+}
+
+int generateDiscImageHash(char hash[33], uint32_t consoleId, const std::string& path) {
+    rc_hash_iterator_t iterator;
+    rc_hash_initialize_iterator(&iterator, path.c_str(), nullptr, 0);
+    iterator.callbacks.filereader.open = discImageOpen;
+    iterator.callbacks.filereader.seek = discImageSeek;
+    iterator.callbacks.filereader.tell = discImageTell;
+    iterator.callbacks.filereader.read = discImageRead;
+    iterator.callbacks.filereader.close = discImageClose;
+
+    g_disc_image_failed = false;
+    const int success = rc_hash_generate(hash, consoleId, &iterator);
+    rc_hash_destroy_iterator(&iterator);
+    if (g_disc_image_failed) {
+        LOGW("Disc image is damaged or incomplete, no RA hash for consoleId: %u", consoleId);
+        return 0;
+    }
+    return success;
+}
+
 struct ScopedTempVfsFile {
     std::string path;
 
@@ -908,6 +960,8 @@ std::string RetroAchievementsManager::generateHash(uint32_t consoleId, const std
     int hashSuccess = 0;
     if (buffer && bufferSize > 0) {
         hashSuccess = rc_hash_generate_from_buffer(generatedHash, consoleId, buffer, bufferSize);
+    } else if (!gamePath.empty() && usesDiscImage(consoleId)) {
+        hashSuccess = generateDiscImageHash(generatedHash, consoleId, gamePath);
     } else if (!gamePath.empty()) {
         hashSuccess = rc_hash_generate_from_file(generatedHash, consoleId, gamePath.c_str());
     }

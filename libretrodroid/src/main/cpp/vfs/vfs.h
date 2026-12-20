@@ -48,6 +48,7 @@ public:
     void deinitialize();
     void registerTempFile(VFSFile file);
     void unregisterTempFile(const std::string& virtualPath);
+    int openReadOnlyFd(const std::string& path);
 
 private:
     VFS() {}

@@ -284,6 +284,8 @@ private:
     bool dirtyVideo = false;
     double currentContentFps = 60.0;
     double currentCoreSampleRate = 48000.0;
+    bool geometryUpdatesCarryTiming = false;
+    bool buttonsReadAsAnalog = false;
 
     static constexpr size_t SINGLE_SAMPLE_BATCH_FRAMES = 64;
     std::array<int16_t, SINGLE_SAMPLE_BATCH_FRAMES * 2> singleSampleBuffer {};
