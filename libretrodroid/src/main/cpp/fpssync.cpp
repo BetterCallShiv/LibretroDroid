@@ -52,8 +52,9 @@ unsigned FPSSync::advanceFrames() {
         return stepAccumulated(elapsed);
     }
 
-    if (elapsed > 0.001 && elapsed < frameDuration * 2.5) {
-        emaFramePeriod = emaFramePeriod * 0.85 + elapsed * 0.15;
+    if (elapsed > 0.001 && elapsed < 0.25) {
+        double clampedElapsed = std::min(elapsed, frameDuration * 4.0);
+        emaFramePeriod = emaFramePeriod * 0.85 + clampedElapsed * 0.15;
     }
 
     if (useVSync) {
@@ -70,9 +71,6 @@ unsigned FPSSync::advanceFrames() {
             fastVSyncFrames = 0;
         }
 
-        if (elapsed >= frameDuration * 1.65 && emaFramePeriod < frameDuration * 1.35) {
-            return std::min(2u, static_cast<unsigned>(std::floor((elapsed + frameDuration * 0.25) / frameDuration)));
-        }
         return 1;
     }
 
@@ -90,7 +88,7 @@ unsigned FPSSync::advanceFrames() {
         recoveryStableFrames = 0;
     }
 
-    if (emaFramePeriod >= frameDuration * 1.35 && elapsed >= frameDuration * 1.35) {
+    if (elapsed >= frameDuration * 1.35 || (emaFramePeriod >= frameDuration * 1.15 && elapsed >= frameDuration)) {
         accumulatedSeconds = 0.0;
         return 1;
     }

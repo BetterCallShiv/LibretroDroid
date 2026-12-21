@@ -274,7 +274,9 @@ oboe::DataCallbackResult Audio::onAudioReady(oboe::AudioStream *oboeStream, void
         consecutiveUnderruns = 0;
     }
 
-    double dynamicBufferFactor = computeDynamicBufferConversionFactor(0.001 * numFrames, stretchActive);
+    double streamRate = oboeStream != nullptr ? static_cast<double>(oboeStream->getSampleRate()) : 48000.0;
+    double dt = streamRate > 0.0 ? static_cast<double>(numFrames) / streamRate : 0.01;
+    double dynamicBufferFactor = computeDynamicBufferConversionFactor(dt, stretchActive);
     double currentSpeed = playbackSpeed.load(std::memory_order_acquire);
     double baseFactor = baseConversionFactor.load(std::memory_order_acquire) * currentSpeed;
     double finalConversionFactor = baseFactor * dynamicBufferFactor;
@@ -308,7 +310,7 @@ oboe::DataCallbackResult Audio::onAudioReady(oboe::AudioStream *oboeStream, void
         double fill = capacity > 0 ? static_cast<double>(curAvail) / static_cast<double>(capacity) : 1.0;
 
         if (stretchActive) {
-            if (!allowTimeStretch || fill >= 0.28) {
+            if (!allowTimeStretch || fill >= 0.34) {
                 int32_t flushCount = std::max(0, stretchSrcCount - STRETCH_HOP_OUT);
                 flushCount = std::min(flushCount, STRETCH_OUT_CAPACITY);
                 if (flushCount > 0) {
@@ -327,8 +329,8 @@ oboe::DataCallbackResult Audio::onAudioReady(oboe::AudioStream *oboeStream, void
                 continue;
             }
 
-            double norm = std::clamp((fill - 0.05) / (0.24 - 0.05), 0.0, 1.0);
-            double tempo = 0.68 + 0.30 * norm;
+            double norm = std::clamp((fill - 0.04) / (0.30 - 0.04), 0.0, 1.0);
+            double tempo = 0.45 + 0.53 * norm;
             if (generateStretchHop(*fifoBuffer, baseFactor, tempo)) {
                 continue;
             }
@@ -361,7 +363,7 @@ oboe::DataCallbackResult Audio::onAudioReady(oboe::AudioStream *oboeStream, void
             break;
         }
 
-        if (allowTimeStretch && fill < 0.16 && stretchSrcCount >= STRETCH_SEQ_FRAMES && baseFactor > 0.0) {
+        if (allowTimeStretch && fill < 0.24 && stretchSrcCount >= STRETCH_SEQ_FRAMES && baseFactor > 0.0) {
             int32_t safePullAvail = static_cast<int32_t>(std::floor(std::max(0, curAvail - 16) / baseFactor));
             int32_t minPullForFirstHop = STRETCH_OVERLAP_FRAMES + (STRETCH_HOP_OUT - STRETCH_SEEK_HALF);
             if (safePullAvail >= minPullForFirstHop) {
