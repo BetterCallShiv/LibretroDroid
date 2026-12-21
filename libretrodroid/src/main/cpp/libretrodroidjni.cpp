@@ -1031,6 +1031,13 @@ JNIEXPORT jboolean JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_stepFr
     return runStepWithCallbacks(env, glRetroView) ? JNI_TRUE : JNI_FALSE;
 }
 
+JNIEXPORT jlong JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_getUniqueFrameCount(
+    JNIEnv* env,
+    jclass obj
+) {
+    return static_cast<jlong>(LibretroDroid::getInstance().getUniqueFrameCount());
+}
+
 JNIEXPORT void JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_setRumbleEnabled(
     JNIEnv* env,
     jclass obj,

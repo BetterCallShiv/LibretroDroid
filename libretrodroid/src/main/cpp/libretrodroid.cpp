@@ -139,6 +139,7 @@ void LibretroDroid::resetGlobalVariables() {
     singleSampleFrames = 0;
     currentContentFps = 60.0;
     currentCoreSampleRate = 48000.0;
+    uniqueFrameCount.store(0, std::memory_order_relaxed);
 }
 
 int LibretroDroid::availableDisks() {
@@ -1337,11 +1338,17 @@ void LibretroDroid::handleVideoRefresh(
     size_t pitch
 ) {
     if (graphicsApi == GraphicsApi::VULKAN) {
+        bool valid = data == RETRO_HW_FRAME_BUFFER_VALID;
+        if (valid && width > 0 && height > 0) {
+            uniqueFrameCount.fetch_add(1, std::memory_order_relaxed);
+        }
         if (vulkanHwRender != nullptr) {
-            bool valid = data == RETRO_HW_FRAME_BUFFER_VALID;
             vulkanHwRender->onVideoRefresh(valid, data != nullptr && !valid, width, height);
         }
         return;
+    }
+    if (data != nullptr && width > 0 && height > 0) {
+        uniqueFrameCount.fetch_add(1, std::memory_order_relaxed);
     }
     if (video) {
         video->onNewFrame(data, width, height, pitch);

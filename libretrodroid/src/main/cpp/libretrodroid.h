@@ -147,6 +147,7 @@ public:
     void* getCoreMemoryData(unsigned id);
     size_t getCoreMemorySize(unsigned id);
     bool isGameLoaded() const { return gameLoaded; }
+    uint64_t getUniqueFrameCount() const { return uniqueFrameCount.load(std::memory_order_relaxed); }
     std::string coreIdentity();
 
     bool requiresVideoRefresh() const;
@@ -314,6 +315,7 @@ private:
     bool vulkanSessionOpen = false;
     int openGlSessions = 0;
     std::atomic<int> rejectedCreateError {0};
+    std::atomic<uint64_t> uniqueFrameCount {0};
     std::thread::id vulkanSessionThread;
     std::unique_ptr<Audio> audio;
     std::unique_ptr<Video> video;
