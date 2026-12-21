@@ -103,6 +103,26 @@ int16_t Input::getInputState(unsigned port, unsigned device, unsigned index, uns
         }
 
         case RETRO_DEVICE_POINTER: {
+            if (touchPointsActive && port == 0) {
+                if (id == RETRO_DEVICE_ID_POINTER_COUNT) {
+                    return (int16_t) resolvedTouchPoints.size();
+                }
+                if (index >= resolvedTouchPoints.size()) {
+                    return 0;
+                }
+                const auto& point = resolvedTouchPoints[index];
+                switch (id) {
+                    case RETRO_DEVICE_ID_POINTER_PRESSED:
+                        return 1;
+                    case RETRO_DEVICE_ID_POINTER_X:
+                        return (int16_t) (2.0 * (point.first - 0.5f) * MAX_RANGE_MOTION);
+                    case RETRO_DEVICE_ID_POINTER_Y:
+                        return (int16_t) (2.0 * (point.second - 0.5f) * MAX_RANGE_MOTION);
+                    default:
+                        return 0;
+                }
+            }
+
             // TODO... Here we should hanlde multitouch...
             if (index > 0) {
                 return 0;
@@ -213,6 +233,18 @@ void Input::onMotionEvent(int port, int motionSource, float xAxis, float yAxis) 
             pads[port].pointerScreenYAxis = yAxis;
             break;
     }
+}
+
+void Input::setTouchPoints(std::vector<std::pair<float, float>> points) {
+    if (points.size() > MAX_TOUCH_POINTS) {
+        points.resize(MAX_TOUCH_POINTS);
+    }
+    rawTouchPoints = std::move(points);
+    touchPointsActive = true;
+}
+
+void Input::setResolvedTouchPoints(std::vector<std::pair<float, float>> points) {
+    resolvedTouchPoints = std::move(points);
 }
 
 template<typename... T>

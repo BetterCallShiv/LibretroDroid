@@ -21,6 +21,8 @@
 #include <cstdint>
 #include <unordered_set>
 #include <array>
+#include <utility>
+#include <vector>
 
 namespace libretrodroid {
 
@@ -51,11 +53,17 @@ public:
     static constexpr int RETRO_DEVICE_ID_JOYPAD_UP_RIGHT = 51;
     static constexpr int RETRO_DEVICE_ID_JOYPAD_DOWN_LEFT = 52;
     static constexpr int RETRO_DEVICE_ID_JOYPAD_DOWN_RIGHT = 53;
+    static constexpr size_t MAX_TOUCH_POINTS = 8;
 
     int16_t getInputState(unsigned port, unsigned device, unsigned index, unsigned id);
 
     void onKeyEvent(unsigned int port, int action, int keyCode);
     void onMotionEvent(int port, int motionSource, float xAxis, float yAxis);
+
+    void setTouchPoints(std::vector<std::pair<float, float>> points);
+    bool hasTouchPoints() const { return touchPointsActive; }
+    const std::vector<std::pair<float, float>>& getRawTouchPoints() const { return rawTouchPoints; }
+    void setResolvedTouchPoints(std::vector<std::pair<float, float>> points);
 
 private:
     const int UNKNOWN_KEY = -1;
@@ -66,6 +74,10 @@ private:
     int convertAndroidToLibretroKey(int keyCode) const;
 
     GamePadState pads[4];
+
+    bool touchPointsActive = false;
+    std::vector<std::pair<float, float>> rawTouchPoints;
+    std::vector<std::pair<float, float>> resolvedTouchPoints;
 };
 
 }

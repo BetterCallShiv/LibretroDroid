@@ -68,6 +68,8 @@ interface RetroView : LifecycleObserver {
 
     fun getRumbleEvents(): Flow<RumbleEvent>
 
+    fun getCoreEvents(): Flow<CoreEvent>
+
     fun getGameAspectRatio(): StateFlow<Float?>
 
     fun getRenderedViewport(useEmulationThread: Boolean = true): RectF

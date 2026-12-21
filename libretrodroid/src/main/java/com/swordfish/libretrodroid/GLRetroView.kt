@@ -41,11 +41,13 @@ import com.swordfish.libretrodroid.KtUtils.awaitUninterruptibly
 import com.swordfish.libretrodroid.gamepad.GamepadsManager
 import kotlinx.coroutines.GlobalScope
 import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 import java.util.Locale
 import java.util.concurrent.ConcurrentLinkedQueue
@@ -174,6 +176,7 @@ class GLRetroView(
     private val retroGLIssuesErrors = MutableSharedFlow<Int>(1)
 
     private val rumbleEventsSubject = MutableSharedFlow<RumbleEvent>()
+    private val coreEventsChannel = Channel<CoreEvent>(CORE_EVENTS_CAPACITY, BufferOverflow.DROP_OLDEST)
     private val gameAspectRatioFlow = MutableStateFlow<Float?>(null)
 
     private var lifecycle: Lifecycle? = null
@@ -211,6 +214,8 @@ class GLRetroView(
             data.preferLowLatencyAudio,
             data.gameVirtualFiles.isNotEmpty(),
             data.enableMicrophone,
+            data.enableCoreMessages,
+            data.enableSensors,
             data.skipDuplicateFrames,
             data.immersiveMode,
             getDeviceLanguage()
@@ -283,6 +288,7 @@ class GLRetroView(
             override fun onDisplayRemoved(displayId: Int) = Unit
             override fun onDisplayChanged(displayId: Int) {
                 if (displayId == currentDisplayId()) {
+                    updateSensorDisplayRotation()
                     val updatedRate = dm.getDisplay(displayId)?.refreshRate
                     syncRefreshRateIfChanged(updatedRate)
                 }
@@ -519,6 +525,10 @@ class GLRetroView(
         return retroGLIssuesErrors
     }
 
+    override fun getCoreEvents(): Flow<CoreEvent> {
+        return coreEventsChannel.receiveAsFlow()
+    }
+
     override fun getRumbleEvents(): Flow<RumbleEvent> {
         return rumbleEventsSubject
     }
@@ -633,6 +643,7 @@ class GLRetroView(
         private fun resume() = catchExceptions {
             syncRefreshRateIfChanged()
             registerDisplayListener()
+            updateSensorDisplayRotation()
             LibretroDroid.resume()
             onResume()
             isEmulationReady = true
@@ -831,6 +842,26 @@ class GLRetroView(
         }
     }
 
+    private fun sendCoreMessage(text: ByteArray, durationMs: Int, level: Int, type: Int, priority: Int, progress: Int) {
+        coreEventsChannel.trySend(
+            CoreEvent.Message(String(text, Charsets.UTF_8), durationMs, level, type, priority, progress)
+        )
+    }
+
+    private fun sendCoreShutdown() {
+        coreEventsChannel.trySend(CoreEvent.Shutdown)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun updateSensorDisplayRotation() {
+        if (!data.enableSensors) return
+        val rotation =
+            display?.rotation
+                ?: (context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager)?.defaultDisplay?.rotation
+                ?: return
+        LibretroDroid.setSensorDisplayRotation(rotation)
+    }
+
     private fun publishDisplayAspectRatio() {
         val ratio = LibretroDroid.getDisplayAspectRatio()
         if (ratio > 0f && gameAspectRatioFlow.value != ratio) {
@@ -866,5 +897,6 @@ class GLRetroView(
         const val ERROR_GENERIC = LibretroDroid.ERROR_GENERIC
 
         private val TOUCH_EVENT_OUTSIDE = PointF(-10f, 10f)
+        private const val CORE_EVENTS_CAPACITY = 64
     }
 }

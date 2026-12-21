@@ -163,6 +163,8 @@ public class LibretroDroid {
         boolean preferLowLatencyAudio,
         boolean enableVirtualFileSystem,
         boolean enableMicrophone,
+        boolean enableCoreMessages,
+        boolean enableSensors,
         boolean skipDuplicateFrames,
         ImmersiveMode immersiveMode,
         String language
@@ -178,6 +180,8 @@ public class LibretroDroid {
             preferLowLatencyAudio,
             enableVirtualFileSystem,
             enableMicrophone,
+            enableCoreMessages,
+            enableSensors,
             skipDuplicateFrames,
             immersiveMode,
             language,
@@ -196,6 +200,8 @@ public class LibretroDroid {
         boolean preferLowLatencyAudio,
         boolean enableVirtualFileSystem,
         boolean enableMicrophone,
+        boolean enableCoreMessages,
+        boolean enableSensors,
         boolean skipDuplicateFrames,
         ImmersiveMode immersiveMode,
         String language,
@@ -262,6 +268,8 @@ public class LibretroDroid {
 
     public static native void onMotionEvent(int port, int motionSource, float xAxis, float yAxis);
     public static native void onTouchEvent(float xAxis, float yAxis);
+    public static native void onTouchPoints(float[] coordinates);
+    public static native void setSensorDisplayRotation(int rotation);
 
     public static native void onKeyEvent(int port, int action, int keyCode);
 

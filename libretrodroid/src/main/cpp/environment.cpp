@@ -36,6 +36,7 @@
 #include "vfs/vfsinterfacenegotiation.h"
 #include "vfs/vfs.h"
 #include "microphone/microphoneinterface.h"
+#include "sensors/sensorinterface.h"
 #include "vulkan/vkloader.h"
 #include "vulkan/vkprobe.h"
 #include <libretro_vulkan.h>
@@ -251,6 +252,16 @@ void Environment::deinitialize() {
     screenRotationUpdated = false;
     useVirtualFileSystem = false;
     enableMicrophone = false;
+    enableCoreMessages = false;
+    enableSensors = false;
+    {
+        std::lock_guard<std::mutex> lock(coreEventsMutex);
+        pendingCoreMessages.clear();
+        shutdownRequested = false;
+        pendingCoreEvents.store(false, std::memory_order_release);
+    }
+    coreShutdownRequested.store(false, std::memory_order_release);
+    libretrodroid::SensorInterface::reset();
 
     gameGeometryUpdated = false;
     gameGeometryWidth = 0;
@@ -475,6 +486,41 @@ bool Environment::environment_handle_get_microphone_interface(struct retro_micro
 
     *microphone_interface = *libretrodroid::MicrophoneInterface::getInterface();
     return true;
+}
+
+bool Environment::environment_handle_get_sensor_interface(struct retro_sensor_interface* sensor_interface) {
+    if (!enableSensors || sensor_interface == nullptr) {
+        return false;
+    }
+
+    libretrodroid::SensorInterface::fillInterface(sensor_interface);
+    return true;
+}
+
+void Environment::queueCoreMessage(CoreMessage message) {
+    LOGI("Core message (level %d, type %d, %u ms): %s", message.level, message.type, message.durationMs, message.text.c_str());
+    std::lock_guard<std::mutex> lock(coreEventsMutex);
+    if (pendingCoreMessages.size() >= MAX_PENDING_CORE_MESSAGES) {
+        pendingCoreMessages.erase(pendingCoreMessages.begin());
+    }
+    pendingCoreMessages.push_back(std::move(message));
+    pendingCoreEvents.store(true, std::memory_order_release);
+}
+
+std::vector<Environment::CoreMessage> Environment::takeCoreMessages() {
+    std::lock_guard<std::mutex> lock(coreEventsMutex);
+    std::vector<CoreMessage> result;
+    result.swap(pendingCoreMessages);
+    pendingCoreEvents.store(shutdownRequested, std::memory_order_release);
+    return result;
+}
+
+bool Environment::takeShutdownRequest() {
+    std::lock_guard<std::mutex> lock(coreEventsMutex);
+    bool result = shutdownRequested;
+    shutdownRequested = false;
+    pendingCoreEvents.store(!pendingCoreMessages.empty(), std::memory_order_release);
+    return result;
 }
 
 void Environment::callback_retro_log(enum retro_log_level level, const char *fmt, ...) {
@@ -739,6 +785,65 @@ bool Environment::handle_callback_environment(unsigned cmd, void *data) {
             LOGD("Called RETRO_ENVIRONMENT_GET_MICROPHONE_INTERFACE");
             return environment_handle_get_microphone_interface(static_cast<struct retro_microphone_interface*>(data));
 
+        case RETRO_ENVIRONMENT_GET_SENSOR_INTERFACE:
+            LOGD("Called RETRO_ENVIRONMENT_GET_SENSOR_INTERFACE");
+            return environment_handle_get_sensor_interface(static_cast<struct retro_sensor_interface*>(data));
+
+        case RETRO_ENVIRONMENT_GET_MESSAGE_INTERFACE_VERSION:
+            LOGD("Called RETRO_ENVIRONMENT_GET_MESSAGE_INTERFACE_VERSION");
+            if (!enableCoreMessages || data == nullptr) {
+                return false;
+            }
+            *static_cast<unsigned*>(data) = 1;
+            return true;
+
+        case RETRO_ENVIRONMENT_SET_MESSAGE: {
+            const auto* message = static_cast<const struct retro_message*>(data);
+            if (!enableCoreMessages || message == nullptr || message->msg == nullptr) {
+                return false;
+            }
+            CoreMessage coreMessage;
+            coreMessage.text = message->msg;
+            coreMessage.durationMs = static_cast<unsigned>(std::min<uint64_t>(
+                static_cast<uint64_t>(message->frames) * 1000u / 60u,
+                MAX_CORE_MESSAGE_DURATION_MS
+            ));
+            queueCoreMessage(std::move(coreMessage));
+            return true;
+        }
+
+        case RETRO_ENVIRONMENT_SET_MESSAGE_EXT: {
+            const auto* message = static_cast<const struct retro_message_ext*>(data);
+            if (!enableCoreMessages || message == nullptr || message->msg == nullptr) {
+                return false;
+            }
+            if (message->target == RETRO_MESSAGE_TARGET_LOG) {
+                LOGI("Core log message: %s", message->msg);
+                return true;
+            }
+            CoreMessage coreMessage;
+            coreMessage.text = message->msg;
+            coreMessage.durationMs = std::min<unsigned>(message->duration, MAX_CORE_MESSAGE_DURATION_MS);
+            coreMessage.level = message->level;
+            coreMessage.type = message->type;
+            coreMessage.priority = message->priority;
+            coreMessage.progress = message->progress;
+            queueCoreMessage(std::move(coreMessage));
+            return true;
+        }
+
+        case RETRO_ENVIRONMENT_SHUTDOWN: {
+            if (!enableCoreMessages) {
+                return false;
+            }
+            LOGI("Core requested shutdown");
+            std::lock_guard<std::mutex> lock(coreEventsMutex);
+            shutdownRequested = true;
+            coreShutdownRequested.store(true, std::memory_order_release);
+            pendingCoreEvents.store(true, std::memory_order_release);
+            return true;
+        }
+
         case RETRO_ENVIRONMENT_SET_MEMORY_MAPS: {
             LOGD("Called RETRO_ENVIRONMENT_SET_MEMORY_MAPS");
             const auto* mmap = static_cast<const struct retro_memory_map*>(data);
@@ -913,4 +1018,12 @@ void Environment::setEnableVirtualFileSystem(bool value) {
 
 void Environment::setEnableMicrophone(bool value) {
     this->enableMicrophone = value;
+}
+
+void Environment::setEnableCoreMessages(bool value) {
+    this->enableCoreMessages = value;
+}
+
+void Environment::setEnableSensors(bool value) {
+    this->enableSensors = value;
 }

@@ -68,6 +68,22 @@ public:
 
     void setEnableVirtualFileSystem(bool value);
     void setEnableMicrophone(bool value);
+    void setEnableCoreMessages(bool value);
+    void setEnableSensors(bool value);
+
+    struct CoreMessage {
+        std::string text;
+        unsigned durationMs = 0;
+        int level = RETRO_LOG_INFO;
+        int type = RETRO_MESSAGE_TYPE_NOTIFICATION;
+        int priority = 0;
+        int progress = -1;
+    };
+
+    bool hasPendingCoreEvents() const { return pendingCoreEvents.load(std::memory_order_acquire); }
+    bool isCoreShutdownRequested() const { return coreShutdownRequested.load(std::memory_order_acquire); }
+    std::vector<CoreMessage> takeCoreMessages();
+    bool takeShutdownRequest();
 
 private:
     Environment() {}
@@ -164,6 +180,8 @@ private:
     void traceVulkanEnv(const char* fmt, ...) __attribute__((format(printf, 2, 3)));
     bool environment_handle_get_vfs_interface(struct retro_vfs_interface_info* vfs_interface_info);
     bool environment_handle_get_microphone_interface(struct retro_microphone_interface* microphone_interface);
+    bool environment_handle_get_sensor_interface(struct retro_sensor_interface* sensor_interface);
+    void queueCoreMessage(CoreMessage message);
 
 private:
     retro_hw_context_reset_t hw_context_reset = nullptr;
@@ -177,6 +195,16 @@ private:
     unsigned language = RETRO_LANGUAGE_ENGLISH;
     bool useVirtualFileSystem = false;
     bool enableMicrophone = false;
+    bool enableCoreMessages = false;
+    bool enableSensors = false;
+
+    static constexpr size_t MAX_PENDING_CORE_MESSAGES = 32;
+    static constexpr unsigned MAX_CORE_MESSAGE_DURATION_MS = 0x7fffffffu;
+    std::mutex coreEventsMutex;
+    std::vector<CoreMessage> pendingCoreMessages;
+    bool shutdownRequested = false;
+    std::atomic<bool> pendingCoreEvents { false };
+    std::atomic<bool> coreShutdownRequested { false };
 
     int pixelFormat = RETRO_PIXEL_FORMAT_RGB565;
     unsigned hwGLESMajorVersion = 3;

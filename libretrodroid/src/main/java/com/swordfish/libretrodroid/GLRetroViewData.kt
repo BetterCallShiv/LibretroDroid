@@ -39,6 +39,8 @@ class GLRetroViewData(context: Context) {
     var lowLatencyVideo: Boolean = false
     var skipDuplicateFrames: Boolean = false
     var enableMicrophone: Boolean = false
+    var enableCoreMessages: Boolean = false
+    var enableSensors: Boolean = false
     var immersiveMode: ImmersiveMode? = null
 }
 

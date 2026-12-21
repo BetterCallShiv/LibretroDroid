@@ -208,6 +208,8 @@ add_library(libretrodroid SHARED
         microphone/microphone.cpp
         microphone/microphoneinterface.h
         microphone/microphoneinterface.cpp
+        sensors/sensorinterface.h
+        sensors/sensorinterface.cpp
         retroachievements.h
         retroachievements.cpp
         discimage.h

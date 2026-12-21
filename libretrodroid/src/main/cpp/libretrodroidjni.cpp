@@ -674,6 +674,36 @@ JNIEXPORT void JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_onTouchEve
     LibretroDroid::getInstance().onTouchEvent(xAxis, yAxis);
 }
 
+JNIEXPORT void JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_onTouchPoints(
+    JNIEnv* env,
+    jclass obj,
+    jfloatArray coordinates
+) {
+    std::vector<std::pair<float, float>> points;
+    if (coordinates != nullptr) {
+        jsize length = std::min<jsize>(
+            env->GetArrayLength(coordinates),
+            static_cast<jsize>(Input::MAX_TOUCH_POINTS * 2)
+        );
+        std::vector<jfloat> values(static_cast<size_t>(length));
+        if (length > 0) {
+            env->GetFloatArrayRegion(coordinates, 0, length, values.data());
+        }
+        for (jsize i = 0; i + 1 < length && points.size() < Input::MAX_TOUCH_POINTS; i += 2) {
+            points.emplace_back(values[i], values[i + 1]);
+        }
+    }
+    LibretroDroid::getInstance().onTouchPoints(std::move(points));
+}
+
+JNIEXPORT void JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_setSensorDisplayRotation(
+    JNIEnv* env,
+    jclass obj,
+    jint rotation
+) {
+    LibretroDroid::getInstance().setSensorDisplayRotation(rotation);
+}
+
 JNIEXPORT void JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_onKeyEvent(
     JNIEnv* env,
     jclass obj,
@@ -709,6 +739,8 @@ JNIEXPORT void JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_create(
     jboolean preferLowLatencyAudio,
     jboolean enableVirtualFileSystem,
     jboolean enableMicrophone,
+    jboolean enableCoreMessages,
+    jboolean enableSensors,
     jboolean skipDuplicateFrames,
     jobject immersiveMode,
     jstring language,
@@ -759,6 +791,8 @@ JNIEXPORT void JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_create(
             preferLowLatencyAudio,
             enableVirtualFileSystem,
             enableMicrophone,
+            enableCoreMessages,
+            enableSensors,
             skipDuplicateFrames,
             parsedConfig,
             deviceLanguage.stdString(),
@@ -884,6 +918,58 @@ JNIEXPORT void JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_pause(
     }
 }
 
+static void clearCoreEventException(JNIEnv* env, const char* step) {
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        LOGE("Core event delivery failed at %s", step);
+    }
+}
+
+static void deliverCoreEvents(JNIEnv* env, jobject retroView) {
+    std::vector<Environment::CoreMessage> messages = Environment::getInstance().takeCoreMessages();
+    bool shutdown = Environment::getInstance().takeShutdownRequest();
+    if (messages.empty() && !shutdown) {
+        return;
+    }
+    jclass cls = env->GetObjectClass(retroView);
+    if (cls == nullptr) {
+        clearCoreEventException(env, "GetObjectClass");
+        return;
+    }
+    jmethodID sendCoreMessageMethodID = env->GetMethodID(cls, "sendCoreMessage", "([BIIIII)V");
+    clearCoreEventException(env, "sendCoreMessage lookup");
+    jmethodID sendCoreShutdownMethodID = env->GetMethodID(cls, "sendCoreShutdown", "()V");
+    clearCoreEventException(env, "sendCoreShutdown lookup");
+    env->DeleteLocalRef(cls);
+    if (sendCoreMessageMethodID != nullptr) {
+        for (const auto& message : messages) {
+            auto length = static_cast<jsize>(message.text.size());
+            jbyteArray text = env->NewByteArray(length);
+            if (text == nullptr) {
+                clearCoreEventException(env, "NewByteArray");
+                continue;
+            }
+            env->SetByteArrayRegion(text, 0, length, reinterpret_cast<const jbyte*>(message.text.data()));
+            env->CallVoidMethod(
+                retroView,
+                sendCoreMessageMethodID,
+                text,
+                static_cast<jint>(message.durationMs),
+                static_cast<jint>(message.level),
+                static_cast<jint>(message.type),
+                static_cast<jint>(message.priority),
+                static_cast<jint>(message.progress)
+            );
+            env->DeleteLocalRef(text);
+            clearCoreEventException(env, "sendCoreMessage");
+        }
+    }
+    if (shutdown && sendCoreShutdownMethodID != nullptr) {
+        env->CallVoidMethod(retroView, sendCoreShutdownMethodID);
+        clearCoreEventException(env, "sendCoreShutdown");
+    }
+}
+
 static bool runStepWithCallbacks(JNIEnv* env, jobject glRetroView) {
     bool stepped = LibretroDroid::getInstance().stepFrame();
 
@@ -897,6 +983,13 @@ static bool runStepWithCallbacks(JNIEnv* env, jobject glRetroView) {
             }
             env->DeleteLocalRef(cls);
         }
+        if (env->ExceptionCheck()) {
+            return stepped;
+        }
+    }
+
+    if (Environment::getInstance().hasPendingCoreEvents()) {
+        deliverCoreEvents(env, glRetroView);
         if (env->ExceptionCheck()) {
             return stepped;
         }

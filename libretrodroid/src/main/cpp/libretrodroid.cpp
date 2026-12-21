@@ -49,6 +49,7 @@
 #include "utils/rect.h"
 #include "errorcodes.h"
 #include "vfs/vfs.h"
+#include "sensors/sensorinterface.h"
 #include "vulkan/vkprobe.h"
 #include "vulkan/vkloader.h"
 #include "vulkan/vkcontext.h"
@@ -533,6 +534,43 @@ void LibretroDroid::onTouchEvent(float xAxis, float yAxis) {
     }
 }
 
+void LibretroDroid::onTouchPoints(std::vector<std::pair<float, float>> points) {
+    std::lock_guard<std::mutex> inputLock(inputMutex);
+    if (input) {
+        input->setTouchPoints(std::move(points));
+    }
+}
+
+void LibretroDroid::resolveTouchPointsLocked() {
+    std::lock_guard<std::mutex> inputLock(inputMutex);
+    if (!input || !input->hasTouchPoints()) {
+        return;
+    }
+    VideoLayout* layout = nullptr;
+    if (graphicsApi == GraphicsApi::VULKAN) {
+        if (vkVideo) {
+            layout = &vkVideo->getLayout();
+        }
+    } else if (video) {
+        layout = &video->getLayout();
+    }
+    std::vector<std::pair<float, float>> resolved;
+    if (layout != nullptr) {
+        for (const auto& point : input->getRawTouchPoints()) {
+            auto [x, y] = layout->getRelativePosition(point.first, point.second);
+            if (!(x >= 0.0f && x <= 1.0f && y >= 0.0f && y <= 1.0f)) {
+                continue;
+            }
+            resolved.emplace_back(x, y);
+        }
+    }
+    input->setResolvedTouchPoints(std::move(resolved));
+}
+
+void LibretroDroid::setSensorDisplayRotation(int rotation) {
+    SensorInterface::setDisplayRotation(rotation);
+}
+
 void LibretroDroid::onKeyEvent(unsigned int port, int action, int keyCode) {
     LOGV("Received key event with action (%d) and keycode (%d)", action, keyCode);
     std::lock_guard<std::mutex> lock(inputMutex);
@@ -557,6 +595,8 @@ void LibretroDroid::create(
     bool lowLatencyAudio,
     bool enableVirtualFileSystem,
     bool enableMicrophone,
+    bool enableCoreMessages,
+    bool enableSensors,
     bool duplicateFrames,
     std::optional<ImmersiveMode::Config> immersiveModeConfig,
     const std::string& language,
@@ -608,6 +648,8 @@ void LibretroDroid::create(
     Environment::getInstance().setLanguage(language);
     Environment::getInstance().setEnableVirtualFileSystem(enableVirtualFileSystem);
     Environment::getInstance().setEnableMicrophone(enableMicrophone);
+    Environment::getInstance().setEnableCoreMessages(enableCoreMessages);
+    Environment::getInstance().setEnableSensors(enableSensors);
 
     openglESVersion = GLESVersion;
     screenRefreshRate = refreshRate;
@@ -848,6 +890,7 @@ void LibretroDroid::resume() {
         std::lock_guard<std::mutex> inputLock(inputMutex);
         input = std::make_unique<Input>();
     }
+    SensorInterface::resume();
 
     if (fpsSync) {
         fpsSync->reset();
@@ -879,6 +922,7 @@ void LibretroDroid::pause() {
         std::lock_guard<std::mutex> inputLock(inputMutex);
         input = nullptr;
     }
+    SensorInterface::pause();
 }
 
 void LibretroDroid::step() {
@@ -917,6 +961,10 @@ bool LibretroDroid::stepFrame() {
         return false;
     }
 
+    if (Environment::getInstance().isCoreShutdownRequested()) {
+        return false;
+    }
+
     if (graphicsApi == GraphicsApi::VULKAN && !canStepVulkanLocked()) {
         return false;
     }
@@ -926,6 +974,8 @@ bool LibretroDroid::stepFrame() {
     }
 
     LOGV("Stepping into retro_run()");
+
+    resolveTouchPointsLocked();
 
     unsigned frames = 1;
     if (fpsSync) {

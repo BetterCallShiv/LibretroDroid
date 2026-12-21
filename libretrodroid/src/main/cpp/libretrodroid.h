@@ -102,6 +102,8 @@ public:
         bool lowLatencyAudio,
         bool enableVirtualFileSystem,
         bool enableMicrophone,
+        bool enableCoreMessages,
+        bool enableSensors,
         bool duplicateFrames,
         std::optional<ImmersiveMode::Config> immersiveModeConfig,
         const std::string& language,
@@ -134,6 +136,8 @@ public:
     void onKeyEvent(unsigned int port, int action, int keyCode);
     void onMotionEvent(unsigned int port, unsigned int source, float xAxis, float yAxis);
     void onTouchEvent(float xAxis, float yAxis);
+    void onTouchPoints(std::vector<std::pair<float, float>> points);
+    void setSensorDisplayRotation(int rotation);
 
     void refreshAspectRatio();
     float getAspectRatio();
@@ -212,6 +216,7 @@ private:
     bool vulkanCoreBootingLocked();
     void runVulkanCoreFrame(bool presentLast);
     void refreshVulkanAspectRatioLocked();
+    void resolveTouchPointsLocked();
 
 protected:
     static void callback_hw_video_refresh(const void *data, unsigned width, unsigned height, size_t pitch);

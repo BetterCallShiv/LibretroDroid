@@ -19,11 +19,13 @@ import androidx.lifecycle.OnLifecycleEvent
 import androidx.lifecycle.coroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.Locale
@@ -118,6 +120,7 @@ class VulkanRetroView(
 
     private val retroErrors = MutableSharedFlow<Int>(1)
     private val rumbleEventsSubject = MutableSharedFlow<RumbleEvent>()
+    private val coreEventsChannel = Channel<CoreEvent>(CORE_EVENTS_CAPACITY, BufferOverflow.DROP_OLDEST)
     private val retroEvents =
         MutableSharedFlow<GLRetroView.GLRetroEvents>(
             replay = 1,
@@ -145,6 +148,7 @@ class VulkanRetroView(
     @OnLifecycleEvent(Lifecycle.Event.ON_RESUME)
     fun onResume() {
         registerDisplayListener()
+        updateSensorDisplayRotation()
         queueRenderTask {
             if (canUseCore()) {
                 syncRefreshRateIfChanged()
@@ -446,6 +450,10 @@ class VulkanRetroView(
         }
     }
 
+    override fun getCoreEvents(): Flow<CoreEvent> {
+        return coreEventsChannel.receiveAsFlow()
+    }
+
     override fun getRumbleEvents(): Flow<RumbleEvent> {
         return rumbleEventsSubject
     }
@@ -516,6 +524,26 @@ class VulkanRetroView(
         lifecycle?.coroutineScope?.launch {
             rumbleEventsSubject.emit(RumbleEvent(port, strengthWeak, strengthStrong))
         }
+    }
+
+    private fun sendCoreMessage(text: ByteArray, durationMs: Int, level: Int, type: Int, priority: Int, progress: Int) {
+        coreEventsChannel.trySend(
+            CoreEvent.Message(String(text, Charsets.UTF_8), durationMs, level, type, priority, progress)
+        )
+    }
+
+    private fun sendCoreShutdown() {
+        coreEventsChannel.trySend(CoreEvent.Shutdown)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun updateSensorDisplayRotation() {
+        if (!data.enableSensors) return
+        val rotation =
+            display?.rotation
+                ?: (context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager)?.defaultDisplay?.rotation
+                ?: return
+        LibretroDroid.setSensorDisplayRotation(rotation)
     }
 
     private fun refreshAspectRatio() {
@@ -807,6 +835,8 @@ class VulkanRetroView(
             data.preferLowLatencyAudio,
             data.gameVirtualFiles.isNotEmpty(),
             data.enableMicrophone,
+            data.enableCoreMessages,
+            data.enableSensors,
             data.skipDuplicateFrames,
             data.immersiveMode,
             Locale.getDefault().language,
@@ -908,6 +938,7 @@ class VulkanRetroView(
             override fun onDisplayRemoved(displayId: Int) = Unit
             override fun onDisplayChanged(displayId: Int) {
                 if (displayId == currentDisplayId()) {
+                    updateSensorDisplayRotation()
                     val updatedRate = dm.getDisplay(displayId)?.refreshRate
                     if (updatedRate != null && kotlin.math.abs(updatedRate - lastReportedRefreshRate) <= 0.5f) {
                         return
@@ -1051,6 +1082,7 @@ class VulkanRetroView(
         private val TAG_LOG = VulkanRetroView::class.java.simpleName
         private const val RENDER_THREAD_NAME = "RetroVkThread"
         private const val VSYNC_THREAD_NAME = "RetroVkVsync"
+        private const val CORE_EVENTS_CAPACITY = 64
         private const val VSYNC_START_TIMEOUT_MS = 500L
         private const val VSYNC_WAIT_TIMEOUT_NANOS = 50_000_000L
         private const val SURFACE_DESTROYED_TIMEOUT_MS = 1000L
