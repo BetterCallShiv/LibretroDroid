@@ -343,6 +343,13 @@ public class LibretroDroid {
         String[] ignoredEntries
     );
 
+    public static native byte[] readChdDataSectors(
+        int fd,
+        int dataTrack,
+        int firstSector,
+        int sectorCount
+    );
+
     public static native VulkanSupportInfo queryVulkanSupport();
 
     public static native String coreIdentity();

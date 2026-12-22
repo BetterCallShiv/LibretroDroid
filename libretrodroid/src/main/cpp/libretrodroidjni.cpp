@@ -46,6 +46,7 @@
 #include "renderers/es3/imagerendereres3.h"
 #include "retroachievements.h"
 #include "sevenzip.h"
+#include "chdreader.h"
 #include "utils/jnistring.h"
 #include "vulkan/vkprobe.h"
 #include "vulkan/vkcontext.h"
@@ -1401,6 +1402,44 @@ JNIEXPORT jbyteArray JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_read
     if (!bytes.empty()) {
         env->SetByteArrayRegion(result, 0, (jsize) bytes.size(), reinterpret_cast<const jbyte*>(bytes.data()));
     }
+    return result;
+}
+
+JNIEXPORT jbyteArray JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_readChdDataSectors(
+    JNIEnv* env,
+    jclass obj,
+    jint jFd,
+    jint jDataTrack,
+    jint jFirstSector,
+    jint jSectorCount
+) {
+    if (jFd < 0 || jDataTrack < 0 || jFirstSector < 0 || jSectorCount <= 0) {
+        return nullptr;
+    }
+    std::vector<uint8_t> bytes;
+    std::string error;
+    bool success = false;
+    try {
+        success = ChdReader::readDataSectors(
+            (int) jFd,
+            (uint32_t) jDataTrack,
+            (uint32_t) jFirstSector,
+            (uint32_t) jSectorCount,
+            bytes,
+            error
+        );
+    } catch (const std::exception& exception) {
+        error = exception.what();
+    }
+    if (!success) {
+        LOGD("readChdDataSectors failed: %s", error.c_str());
+        return nullptr;
+    }
+    jbyteArray result = env->NewByteArray((jsize) bytes.size());
+    if (result == nullptr) {
+        return nullptr;
+    }
+    env->SetByteArrayRegion(result, 0, (jsize) bytes.size(), reinterpret_cast<const jbyte*>(bytes.data()));
     return result;
 }
 

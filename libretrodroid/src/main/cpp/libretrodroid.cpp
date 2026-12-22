@@ -816,6 +816,7 @@ void LibretroDroid::destroy() {
     bool wasGameLoaded = gameLoaded;
     gameLoaded = false;
     LOGD("Performing libretrodroid destroy");
+    RetroAchievementsManager::getInstance().onGameUnloading();
 
     if (graphicsApi == GraphicsApi::VULKAN) {
         destroyVulkanCoreLocked();
@@ -1486,6 +1487,7 @@ namespace {
 
 const char* const DOLPHIN_LIBRARY_NAME = "dolphin-emu";
 const double DOLPHIN_MAX_FIELD_RATE = 60.0;
+const char* const CORE_EVENT_SETTER_SYMBOL = "retro_armsx2_set_frame_callback";
 
 }
 
@@ -1518,7 +1520,9 @@ void LibretroDroid::afterGameLoad() {
 
     defaultAspectRatio = findDefaultAspectRatio(system_av_info);
     gameLoaded = true;
-    RetroAchievementsManager::getInstance().onGameLoadedInCore();
+    RetroAchievementsManager::getInstance().onGameLoadedInCore(
+        reinterpret_cast<RetroAchievementsManager::CoreEventSetter>(core->findSymbol(CORE_EVENT_SETTER_SYMBOL))
+    );
 
     std::string identityVersion = identityInfo.library_version != nullptr ? identityInfo.library_version : "";
     std::string identityPath = CoreIdentity::loadedLibraryPath(

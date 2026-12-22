@@ -1,4 +1,5 @@
 #include "retroachievements.h"
+#include "chdreader.h"
 #include "discimage.h"
 #include "log.h"
 #include "libretrodroid.h"
@@ -13,6 +14,7 @@
 #include <cstdio>
 #include <memory>
 #include <mutex>
+#include <sys/prctl.h>
 #include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
@@ -33,6 +35,23 @@ namespace {
 
 static std::once_flag g_hash_init_once;
 static rc_hash_cdreader_t g_default_cdreader{};
+static thread_local bool g_disc_image_failed = false;
+static thread_local bool g_own_chd_reader_only = false;
+
+constexpr unsigned CORE_EVENT_FRAME = 0;
+constexpr unsigned CORE_EVENT_RESET = 1;
+
+struct NativeThreadAttachment {
+    JavaVM* vm = nullptr;
+
+    ~NativeThreadAttachment() {
+        if (vm) {
+            vm->DetachCurrentThread();
+        }
+    }
+};
+
+static thread_local NativeThreadAttachment g_native_thread_attachment;
 
 struct ZipEntryInfo {
     std::string name;
@@ -507,6 +526,7 @@ struct CdReaderTrackHandle {
     void* defaultHandle = nullptr;
     cdfs_track_t* cdfsTrack = nullptr;
     cdfs_file_t cdfsFile{};
+    std::unique_ptr<ChdDisc> chdDisc;
 };
 
 void* vfsFileOpen(const char* path) {
@@ -598,6 +618,19 @@ void* cdReaderOpenTrackIterator(const char* path, uint32_t track, const rc_hash_
 
     const char* ext = path_get_extension(path);
     if (ext && string_is_equal_noncase(ext, "chd")) {
+        const int descriptor = VFS::getInstance().openReadOnlyFd(path);
+        if (auto chdDisc = ChdDisc::open(descriptor, !g_own_chd_reader_only)) {
+            if (track > 1) {
+                return nullptr;
+            }
+            auto* handle = new CdReaderTrackHandle();
+            handle->chdDisc = std::move(chdDisc);
+            return handle;
+        }
+        if (g_own_chd_reader_only) {
+            return nullptr;
+        }
+
         cdfs_track_t* cdfsTrack = openChdTrack(path, track);
         if (!cdfsTrack) {
             return nullptr;
@@ -639,6 +672,9 @@ size_t cdReaderReadSector(void* trackHandle, uint32_t sector, void* buffer, size
     if (!handle) {
         return 0;
     }
+    if (handle->chdDisc) {
+        return handle->chdDisc->readSector(sector, buffer, requestedBytes);
+    }
     if (!handle->isChd) {
         return g_default_cdreader.read_sector
             ? g_default_cdreader.read_sector(handle->defaultHandle, sector, buffer, requestedBytes)
@@ -656,7 +692,7 @@ size_t cdReaderReadSector(void* trackHandle, uint32_t sector, void* buffer, size
 
 uint32_t cdReaderFirstTrackSector(void* trackHandle) {
     auto* handle = static_cast<CdReaderTrackHandle*>(trackHandle);
-    if (!handle) {
+    if (!handle || handle->chdDisc) {
         return 0;
     }
     if (!handle->isChd) {
@@ -672,7 +708,9 @@ void cdReaderCloseTrack(void* trackHandle) {
     if (!handle) {
         return;
     }
-    if (handle->isChd) {
+    if (handle->chdDisc) {
+        g_disc_image_failed = g_disc_image_failed || handle->chdDisc->hasFailed();
+    } else if (handle->isChd) {
         cdfs_close_file(&handle->cdfsFile);
         cdfs_close_track(handle->cdfsTrack);
     } else if (handle->defaultHandle && g_default_cdreader.close_track) {
@@ -716,8 +754,6 @@ void ensureHashSupportInitialized() {
         rc_hash_init_custom_cdreader(&cdReader);
     });
 }
-
-static thread_local bool g_disc_image_failed = false;
 
 bool usesDiscImage(uint32_t consoleId) {
     return consoleId == RC_CONSOLE_GAMECUBE || consoleId == RC_CONSOLE_WII;
@@ -809,6 +845,17 @@ static void rc_client_server_call_bridge(const rc_api_request_t* request, rc_cli
     self->handleServerCall(request, callback, callback_data);
 }
 
+static void core_event_bridge(unsigned event) {
+    RetroAchievementsManager::getInstance().onCoreEvent(event);
+}
+
+static void clearNativeThreadException(JNIEnv* env) {
+    if (env && g_native_thread_attachment.vm && env->ExceptionCheck()) {
+        env->ExceptionDescribe();
+        env->ExceptionClear();
+    }
+}
+
 static void rc_client_event_handler_bridge(const rc_client_event_t* event, rc_client_t* client) {
     auto* self = (RetroAchievementsManager*) rc_client_get_userdata(client);
     if (!self) return;
@@ -870,10 +917,15 @@ JNIEnv* RetroAchievementsManager::getEnv() {
     JNIEnv* env = nullptr;
     jint res = m_jvm->GetEnv((void**)&env, JNI_VERSION_1_6);
     if (res == JNI_EDETACHED) {
-        if (m_jvm->AttachCurrentThread(&env, nullptr) != JNI_OK) {
+        char threadName[16] = {0};
+        prctl(PR_GET_NAME, threadName);
+        JavaVMAttachArgs args { JNI_VERSION_1_6, threadName, nullptr };
+        if (m_jvm->AttachCurrentThread(&env, &args) != JNI_OK) {
             return nullptr;
         }
+        g_native_thread_attachment.vm = m_jvm;
     }
+    clearNativeThreadException(env);
     return env;
 }
 
@@ -963,7 +1015,13 @@ std::string RetroAchievementsManager::generateHash(uint32_t consoleId, const std
     } else if (!gamePath.empty() && usesDiscImage(consoleId)) {
         hashSuccess = generateDiscImageHash(generatedHash, consoleId, gamePath);
     } else if (!gamePath.empty()) {
+        g_disc_image_failed = false;
+        g_own_chd_reader_only = consoleId == RC_CONSOLE_PLAYSTATION_2;
         hashSuccess = rc_hash_generate_from_file(generatedHash, consoleId, gamePath.c_str());
+        if (g_disc_image_failed) {
+            LOGW("Disc image is damaged or not supported, no RA hash for consoleId: %u", consoleId);
+            hashSuccess = 0;
+        }
     }
 
     if (hashSuccess && generatedHash[0] != '\0') {
@@ -1066,6 +1124,7 @@ void RetroAchievementsManager::loadGame(uint32_t consoleId, const std::string& h
         return;
     }
 
+    stopCoreEvents();
     m_console_id = consoleId;
     m_memory_initialized = false;
     rc_libretro_memory_destroy(&m_memory_regions);
@@ -1095,11 +1154,53 @@ void RetroAchievementsManager::ensureMemoryInitialized() {
     m_memory_initialized = true;
 }
 
-void RetroAchievementsManager::onGameLoadedInCore() {
+void RetroAchievementsManager::updateCoreEvents() {
+    const bool wanted = m_memory_initialized &&
+        rc_client_is_game_loaded(m_client) &&
+        rc_client_is_processing_required(m_client);
+    if (wanted == m_core_events_enabled) {
+        return;
+    }
+    m_core_events_enabled = wanted;
+    m_core_event_setter(wanted ? &core_event_bridge : nullptr);
+    LOGI("RetroAchievements core events: %s", wanted ? "on" : "off");
+}
+
+void RetroAchievementsManager::stopCoreEvents() {
+    if (m_core_events_enabled) {
+        m_core_events_enabled = false;
+        m_core_event_setter(nullptr);
+    }
+}
+
+void RetroAchievementsManager::onGameLoadedInCore(CoreEventSetter coreEventSetter) {
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
+    stopCoreEvents();
+    m_core_event_setter = coreEventSetter;
     m_memory_initialized = false;
     rc_libretro_memory_destroy(&m_memory_regions);
     ensureMemoryInitialized();
+}
+
+void RetroAchievementsManager::onGameUnloading() {
+    std::lock_guard<std::recursive_mutex> lock(m_mutex);
+    stopCoreEvents();
+    m_core_event_setter = nullptr;
+}
+
+void RetroAchievementsManager::onCoreEvent(unsigned event) {
+    std::lock_guard<std::recursive_mutex> lock(m_mutex);
+    if (!m_client || !m_core_events_enabled) {
+        return;
+    }
+    if (event == CORE_EVENT_FRAME) {
+        rc_client_do_frame(m_client);
+    } else if (event == CORE_EVENT_RESET) {
+        rc_client_reset(m_client);
+    }
+    if (g_native_thread_attachment.vm) {
+        clearNativeThreadException(getEnv());
+    }
 }
 
 void RetroAchievementsManager::doFrame() {
@@ -1108,6 +1209,13 @@ void RetroAchievementsManager::doFrame() {
         return;
     }
     ensureMemoryInitialized();
+    if (m_core_event_setter) {
+        if (!m_core_events_enabled) {
+            rc_client_idle(m_client);
+        }
+        updateCoreEvents();
+        return;
+    }
     if (rc_client_is_game_loaded(m_client)) {
         rc_client_do_frame(m_client);
     } else {
@@ -1126,13 +1234,14 @@ void RetroAchievementsManager::idle() {
 
 void RetroAchievementsManager::reset() {
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
-    if (m_client) {
+    if (m_client && !m_core_events_enabled) {
         rc_client_reset(m_client);
     }
 }
 
 void RetroAchievementsManager::destroy() {
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
+    stopCoreEvents();
     if (m_client) {
         rc_client_destroy(m_client);
         m_client = nullptr;

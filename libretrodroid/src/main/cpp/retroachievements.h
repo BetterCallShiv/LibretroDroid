@@ -23,6 +23,9 @@ namespace libretrodroid {
 
 class RetroAchievementsManager {
 public:
+    using CoreEventCallback = void (*)(unsigned event);
+    using CoreEventSetter = void (*)(CoreEventCallback callback);
+
     static RetroAchievementsManager& getInstance() {
         static RetroAchievementsManager instance;
         return instance;
@@ -37,7 +40,9 @@ public:
     std::string generateHash(uint32_t consoleId, const std::string& gamePath, const uint8_t* buffer = nullptr, size_t bufferSize = 0);
     std::string generateHashFromFd(uint32_t consoleId, int fd, const std::string& fileName);
     std::string generateHashFromVirtualFiles(uint32_t consoleId, std::vector<VFSFile> virtualFiles);
-    void onGameLoadedInCore();
+    void onGameLoadedInCore(CoreEventSetter coreEventSetter);
+    void onGameUnloading();
+    void onCoreEvent(unsigned event);
     void doFrame();
     void idle();
     void reset();
@@ -67,6 +72,8 @@ private:
 
     void initMemory(uint32_t consoleId);
     void ensureMemoryInitialized();
+    void updateCoreEvents();
+    void stopCoreEvents();
     JNIEnv* getEnv();
 
     struct PendingRequest {
@@ -83,6 +90,8 @@ private:
     bool m_initialized = false;
     bool m_memory_initialized = false;
     uint32_t m_memory_map_revision = 0;
+    CoreEventSetter m_core_event_setter = nullptr;
+    bool m_core_events_enabled = false;
     std::atomic<bool> m_hardcore { false };
     uint32_t m_console_id = 0;
     int64_t m_next_request_id = 0;

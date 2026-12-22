@@ -216,6 +216,8 @@ add_library(libretrodroid SHARED
         discimage.cpp
         sevenzip.h
         sevenzip.cpp
+        chdreader.h
+        chdreader.cpp
         vulkan/vkloader.h
         vulkan/vkloader.cpp
         vulkan/vkprobe.h
