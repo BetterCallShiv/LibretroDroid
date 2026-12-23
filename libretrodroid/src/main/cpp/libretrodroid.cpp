@@ -622,6 +622,9 @@ bool LibretroDroid::sendPhoneKey(unsigned int port, int action, int keyCode) {
 
 void LibretroDroid::releasePhoneKeysLocked() {
     retro_keyboard_event_t callback = Environment::getInstance().getKeyboardCallback();
+    if (!pressedPhoneKeys.empty()) {
+        LOGD("Java core: releasing %zu held phone keys", pressedPhoneKeys.size());
+    }
     if (gameLoaded && core && callback != nullptr) {
         for (unsigned phoneKey : pressedPhoneKeys) {
             callback(false, phoneKey, phoneKey, RETROKMOD_NONE);
@@ -633,13 +636,18 @@ void LibretroDroid::releasePhoneKeysLocked() {
 bool LibretroDroid::setCoreText(unsigned int requestId, const std::u16string& text) {
     std::lock_guard<std::mutex> lock(coreLock);
     if (!gameLoaded || !core || setCoreTextFunction == nullptr) {
+        LOGW("Java core: text for request %u dropped, no game or no text input", requestId);
         return false;
     }
-    return setCoreTextFunction(
+    bool accepted = setCoreTextFunction(
         requestId,
         reinterpret_cast<const uint16_t*>(text.data()),
         static_cast<int32_t>(text.size())
     );
+    if (!accepted) {
+        LOGW("Java core: text for request %u not accepted", requestId);
+    }
+    return accepted;
 }
 
 void LibretroDroid::onKeyEvent(unsigned int port, int action, int keyCode) {
@@ -1594,6 +1602,13 @@ void LibretroDroid::afterGameLoad() {
         ? reinterpret_cast<decltype(setCoreTextFunction)>(core->findSymbol(CORE_TEXT_SETTER_SYMBOL))
         : nullptr;
     Environment::getInstance().setAnswersTextRequests(setCoreTextFunction != nullptr);
+    if (isNanoJ2me) {
+        LOGI(
+            "Java core: phone keys %s, text input %s",
+            Environment::getInstance().getKeyboardCallback() != nullptr ? "on" : "missing",
+            setCoreTextFunction != nullptr ? "on" : "missing"
+        );
+    }
 
     struct retro_system_av_info system_av_info {};
     core->retro_get_system_av_info(&system_av_info);
