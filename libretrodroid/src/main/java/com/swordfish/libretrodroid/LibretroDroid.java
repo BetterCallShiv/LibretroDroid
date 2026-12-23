@@ -273,6 +273,7 @@ public class LibretroDroid {
     public static native void setSensorDisplayRotation(int rotation);
 
     public static native void onKeyEvent(int port, int action, int keyCode);
+    public static native boolean setCoreText(int requestId, String text);
 
     public static native void refreshAspectRatio();
     public static native float getDisplayAspectRatio();

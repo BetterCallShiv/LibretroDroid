@@ -454,6 +454,14 @@ class VulkanRetroView(
         return coreEventsChannel.receiveAsFlow()
     }
 
+    override fun sendCoreText(requestId: Int, text: String) {
+        queueRenderTask {
+            if (canUseCore()) {
+                LibretroDroid.setCoreText(requestId, text)
+            }
+        }
+    }
+
     override fun getRumbleEvents(): Flow<RumbleEvent> {
         return rumbleEventsSubject
     }
@@ -534,6 +542,16 @@ class VulkanRetroView(
 
     private fun sendCoreShutdown() {
         coreEventsChannel.trySend(CoreEvent.Shutdown)
+    }
+
+    private fun sendCoreTextRequest(id: Int, constraints: Int, maxLength: Int, multiline: Boolean, text: String) {
+        coreEventsChannel.trySend(
+            if (id == 0) {
+                CoreEvent.TextRequestEnded
+            } else {
+                CoreEvent.TextRequest(id, constraints, maxLength, multiline, text)
+            }
+        )
     }
 
     @Suppress("DEPRECATION")

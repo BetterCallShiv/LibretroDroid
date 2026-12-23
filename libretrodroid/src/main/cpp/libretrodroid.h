@@ -134,6 +134,7 @@ public:
     bool takeVulkanFrameParams(VkVideoFrameParams& out);
 
     void onKeyEvent(unsigned int port, int action, int keyCode);
+    bool setCoreText(unsigned int requestId, const std::u16string& text);
     void onMotionEvent(unsigned int port, unsigned int source, float xAxis, float yAxis);
     void onTouchEvent(float xAxis, float yAxis);
     void onTouchPoints(std::vector<std::pair<float, float>> points);
@@ -218,6 +219,8 @@ private:
     void runVulkanCoreFrame(bool presentLast);
     void refreshVulkanAspectRatioLocked();
     void resolveTouchPointsLocked();
+    bool sendPhoneKey(unsigned int port, int action, int keyCode);
+    void releasePhoneKeysLocked();
 
 protected:
     static void callback_hw_video_refresh(const void *data, unsigned width, unsigned height, size_t pitch);
@@ -293,6 +296,9 @@ private:
     bool geometryUpdatesCarryTiming = false;
     bool buttonsReadAsAnalog = false;
     bool reportsFastForward = false;
+    std::atomic<bool> usesPhoneKeys { false };
+    std::unordered_set<unsigned> pressedPhoneKeys;
+    bool (*setCoreTextFunction)(uint32_t id, const uint16_t* text, int32_t length) = nullptr;
 
     static constexpr size_t SINGLE_SAMPLE_BATCH_FRAMES = 64;
     std::array<int16_t, SINGLE_SAMPLE_BATCH_FRAMES * 2> singleSampleBuffer {};

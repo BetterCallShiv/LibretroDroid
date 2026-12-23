@@ -10,6 +10,16 @@ sealed class CoreEvent {
         val progress: Int,
     ) : CoreEvent()
 
+    data class TextRequest(
+        val id: Int,
+        val constraints: Int,
+        val maxLength: Int,
+        val multiline: Boolean,
+        val text: String,
+    ) : CoreEvent()
+
+    object TextRequestEnded : CoreEvent()
+
     object Shutdown : CoreEvent()
 
     companion object {

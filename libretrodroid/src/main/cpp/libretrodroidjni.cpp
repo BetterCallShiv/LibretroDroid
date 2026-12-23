@@ -715,6 +715,20 @@ JNIEXPORT void JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_onKeyEvent
     LibretroDroid::getInstance().onKeyEvent(port, action, keyCode);
 }
 
+JNIEXPORT jboolean JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_setCoreText(
+    JNIEnv* env,
+    jclass obj,
+    jint requestId,
+    jstring text
+) {
+    jsize length = env->GetStringLength(text);
+    std::u16string value(static_cast<size_t>(length), u'\0');
+    if (length > 0) {
+        env->GetStringRegion(text, 0, length, reinterpret_cast<jchar*>(&value[0]));
+    }
+    return LibretroDroid::getInstance().setCoreText(static_cast<unsigned int>(requestId), value);
+}
+
 JNIEXPORT void JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_setDeviceGLESVersion(
     JNIEnv* env,
     jclass obj,
@@ -929,7 +943,9 @@ static void clearCoreEventException(JNIEnv* env, const char* step) {
 static void deliverCoreEvents(JNIEnv* env, jobject retroView) {
     std::vector<Environment::CoreMessage> messages = Environment::getInstance().takeCoreMessages();
     bool shutdown = Environment::getInstance().takeShutdownRequest();
-    if (messages.empty() && !shutdown) {
+    Environment::TextRequest textRequest;
+    bool hasTextRequest = Environment::getInstance().takeTextRequest(textRequest);
+    if (messages.empty() && !shutdown && !hasTextRequest) {
         return;
     }
     jclass cls = env->GetObjectClass(retroView);
@@ -941,6 +957,12 @@ static void deliverCoreEvents(JNIEnv* env, jobject retroView) {
     clearCoreEventException(env, "sendCoreMessage lookup");
     jmethodID sendCoreShutdownMethodID = env->GetMethodID(cls, "sendCoreShutdown", "()V");
     clearCoreEventException(env, "sendCoreShutdown lookup");
+    jmethodID sendCoreTextRequestMethodID = nullptr;
+    if (hasTextRequest) {
+        sendCoreTextRequestMethodID =
+            env->GetMethodID(cls, "sendCoreTextRequest", "(IIIZLjava/lang/String;)V");
+        clearCoreEventException(env, "sendCoreTextRequest lookup");
+    }
     env->DeleteLocalRef(cls);
     if (sendCoreMessageMethodID != nullptr) {
         for (const auto& message : messages) {
@@ -968,6 +990,27 @@ static void deliverCoreEvents(JNIEnv* env, jobject retroView) {
     if (shutdown && sendCoreShutdownMethodID != nullptr) {
         env->CallVoidMethod(retroView, sendCoreShutdownMethodID);
         clearCoreEventException(env, "sendCoreShutdown");
+    }
+    if (sendCoreTextRequestMethodID != nullptr) {
+        jstring text = env->NewString(
+            reinterpret_cast<const jchar*>(textRequest.text.data()),
+            static_cast<jsize>(textRequest.text.size())
+        );
+        if (text == nullptr) {
+            clearCoreEventException(env, "NewString");
+            return;
+        }
+        env->CallVoidMethod(
+            retroView,
+            sendCoreTextRequestMethodID,
+            static_cast<jint>(textRequest.id),
+            static_cast<jint>(textRequest.constraints),
+            static_cast<jint>(textRequest.maxLength),
+            static_cast<jboolean>(textRequest.multiline),
+            text
+        );
+        env->DeleteLocalRef(text);
+        clearCoreEventException(env, "sendCoreTextRequest");
     }
 }
 

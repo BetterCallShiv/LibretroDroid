@@ -70,6 +70,8 @@ interface RetroView : LifecycleObserver {
 
     fun getCoreEvents(): Flow<CoreEvent>
 
+    fun sendCoreText(requestId: Int, text: String)
+
     fun getGameAspectRatio(): StateFlow<Float?>
 
     fun getRenderedViewport(useEmulationThread: Boolean = true): RectF

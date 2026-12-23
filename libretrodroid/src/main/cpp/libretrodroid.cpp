@@ -18,6 +18,8 @@
 #include <jni.h>
 
 #include <EGL/egl.h>
+#include <android/input.h>
+#include <android/keycodes.h>
 
 #include <algorithm>
 #include <chrono>
@@ -139,6 +141,9 @@ void LibretroDroid::resetGlobalVariables() {
     singleSampleFrames = 0;
     currentContentFps = 60.0;
     currentCoreSampleRate = 48000.0;
+    usesPhoneKeys.store(false, std::memory_order_release);
+    pressedPhoneKeys.clear();
+    setCoreTextFunction = nullptr;
     uniqueFrameCount.store(0, std::memory_order_relaxed);
 }
 
@@ -572,8 +577,76 @@ void LibretroDroid::setSensorDisplayRotation(int rotation) {
     SensorInterface::setDisplayRotation(rotation);
 }
 
+namespace {
+
+unsigned phoneKeyForAndroidKey(int keyCode) {
+    if (keyCode >= AKEYCODE_0 && keyCode <= AKEYCODE_9) {
+        return RETROK_0 + static_cast<unsigned>(keyCode - AKEYCODE_0);
+    }
+    if (keyCode == AKEYCODE_STAR) {
+        return RETROK_ASTERISK;
+    }
+    return keyCode == AKEYCODE_POUND ? RETROK_HASH : RETROK_UNKNOWN;
+}
+
+}
+
+bool LibretroDroid::sendPhoneKey(unsigned int port, int action, int keyCode) {
+    unsigned phoneKey = phoneKeyForAndroidKey(keyCode);
+    if (phoneKey == RETROK_UNKNOWN) {
+        return false;
+    }
+    if (port != 0) {
+        return true;
+    }
+
+    std::lock_guard<std::mutex> lock(coreLock);
+    retro_keyboard_event_t callback = Environment::getInstance().getKeyboardCallback();
+    if (!usesPhoneKeys.load(std::memory_order_acquire) || !gameLoaded || !core || callback == nullptr) {
+        return true;
+    }
+    {
+        std::lock_guard<std::mutex> inputLock(inputMutex);
+        if (!input) {
+            return true;
+        }
+    }
+
+    if (action == AKEY_EVENT_ACTION_DOWN && pressedPhoneKeys.insert(phoneKey).second) {
+        callback(true, phoneKey, phoneKey, RETROKMOD_NONE);
+    } else if (action == AKEY_EVENT_ACTION_UP && pressedPhoneKeys.erase(phoneKey) > 0) {
+        callback(false, phoneKey, phoneKey, RETROKMOD_NONE);
+    }
+    return true;
+}
+
+void LibretroDroid::releasePhoneKeysLocked() {
+    retro_keyboard_event_t callback = Environment::getInstance().getKeyboardCallback();
+    if (gameLoaded && core && callback != nullptr) {
+        for (unsigned phoneKey : pressedPhoneKeys) {
+            callback(false, phoneKey, phoneKey, RETROKMOD_NONE);
+        }
+    }
+    pressedPhoneKeys.clear();
+}
+
+bool LibretroDroid::setCoreText(unsigned int requestId, const std::u16string& text) {
+    std::lock_guard<std::mutex> lock(coreLock);
+    if (!gameLoaded || !core || setCoreTextFunction == nullptr) {
+        return false;
+    }
+    return setCoreTextFunction(
+        requestId,
+        reinterpret_cast<const uint16_t*>(text.data()),
+        static_cast<int32_t>(text.size())
+    );
+}
+
 void LibretroDroid::onKeyEvent(unsigned int port, int action, int keyCode) {
     LOGV("Received key event with action (%d) and keycode (%d)", action, keyCode);
+    if (usesPhoneKeys.load(std::memory_order_acquire) && sendPhoneKey(port, action, keyCode)) {
+        return;
+    }
     std::lock_guard<std::mutex> lock(inputMutex);
     if (input) {
         input->onKeyEvent(port, action, keyCode);
@@ -813,6 +886,10 @@ void LibretroDroid::destroy() {
 
     std::lock_guard<std::mutex> lock(coreLock);
 
+    releasePhoneKeysLocked();
+    usesPhoneKeys.store(false, std::memory_order_release);
+    setCoreTextFunction = nullptr;
+
     bool wasGameLoaded = gameLoaded;
     gameLoaded = false;
     LOGD("Performing libretrodroid destroy");
@@ -920,6 +997,7 @@ void LibretroDroid::pause() {
 
     RetroAchievementsManager::getInstance().idle();
 
+    releasePhoneKeysLocked();
     {
         std::lock_guard<std::mutex> inputLock(inputMutex);
         input = nullptr;
@@ -1410,6 +1488,7 @@ void LibretroDroid::reset() {
         return;
     }
 
+    releasePhoneKeysLocked();
     core->retro_reset();
     RetroAchievementsManager::getInstance().reset();
     rewindBuffer.clear();
@@ -1493,8 +1572,10 @@ namespace {
 
 const char* const DOLPHIN_LIBRARY_NAME = "dolphin-emu";
 const char* const DOSBOX_PURE_LIBRARY_NAME = "DOSBox-pure";
+const char* const NANO_J2ME_LIBRARY_NAME = "nano_j2me";
 const double DOLPHIN_MAX_FIELD_RATE = 60.0;
 const char* const CORE_EVENT_SETTER_SYMBOL = "retro_armsx2_set_frame_callback";
+const char* const CORE_TEXT_SETTER_SYMBOL = "nano_j2me_set_text";
 
 }
 
@@ -1505,7 +1586,14 @@ void LibretroDroid::afterGameLoad() {
     bool isDolphin = identityName == DOLPHIN_LIBRARY_NAME;
     geometryUpdatesCarryTiming = isDolphin;
     buttonsReadAsAnalog = isDolphin;
-    reportsFastForward = identityName == DOSBOX_PURE_LIBRARY_NAME;
+    bool isNanoJ2me = identityName == NANO_J2ME_LIBRARY_NAME;
+    usesPhoneKeys.store(isNanoJ2me, std::memory_order_release);
+    reportsFastForward = identityName == DOSBOX_PURE_LIBRARY_NAME || isNanoJ2me;
+    Environment::getInstance().setAnswersFastForwarding(isNanoJ2me);
+    setCoreTextFunction = isNanoJ2me
+        ? reinterpret_cast<decltype(setCoreTextFunction)>(core->findSymbol(CORE_TEXT_SETTER_SYMBOL))
+        : nullptr;
+    Environment::getInstance().setAnswersTextRequests(setCoreTextFunction != nullptr);
 
     struct retro_system_av_info system_av_info {};
     core->retro_get_system_av_info(&system_av_info);

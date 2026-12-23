@@ -258,10 +258,15 @@ void Environment::deinitialize() {
         std::lock_guard<std::mutex> lock(coreEventsMutex);
         pendingCoreMessages.clear();
         shutdownRequested = false;
+        textRequestPending = false;
+        textRequest = TextRequest();
         pendingCoreEvents.store(false, std::memory_order_release);
     }
     coreShutdownRequested.store(false, std::memory_order_release);
     fastForwardRate = 0.0f;
+    answersFastForwarding = false;
+    answersTextRequests = false;
+    keyboardCallback = nullptr;
     libretrodroid::SensorInterface::reset();
 
     gameGeometryUpdated = false;
@@ -512,7 +517,7 @@ std::vector<Environment::CoreMessage> Environment::takeCoreMessages() {
     std::lock_guard<std::mutex> lock(coreEventsMutex);
     std::vector<CoreMessage> result;
     result.swap(pendingCoreMessages);
-    pendingCoreEvents.store(shutdownRequested, std::memory_order_release);
+    pendingCoreEvents.store(shutdownRequested || textRequestPending, std::memory_order_release);
     return result;
 }
 
@@ -520,8 +525,55 @@ bool Environment::takeShutdownRequest() {
     std::lock_guard<std::mutex> lock(coreEventsMutex);
     bool result = shutdownRequested;
     shutdownRequested = false;
-    pendingCoreEvents.store(!pendingCoreMessages.empty(), std::memory_order_release);
+    pendingCoreEvents.store(!pendingCoreMessages.empty() || textRequestPending, std::memory_order_release);
     return result;
+}
+
+bool Environment::takeTextRequest(TextRequest& request) {
+    std::lock_guard<std::mutex> lock(coreEventsMutex);
+    if (!textRequestPending) {
+        return false;
+    }
+    textRequestPending = false;
+    request = std::move(textRequest);
+    textRequest = TextRequest();
+    pendingCoreEvents.store(!pendingCoreMessages.empty() || shutdownRequested, std::memory_order_release);
+    return true;
+}
+
+namespace {
+
+constexpr unsigned NANO_J2ME_SET_TEXT_REQUEST = 0x4A54 | RETRO_ENVIRONMENT_PRIVATE;
+
+struct NanoJ2meTextRequest {
+    uint32_t id;
+    uint32_t constraints;
+    int32_t maxLength;
+    int32_t multiline;
+    int32_t length;
+    const uint16_t* text;
+};
+
+}
+
+bool Environment::environment_handle_set_text_request(const void* data) {
+    if (data == nullptr || !answersTextRequests) {
+        return false;
+    }
+    const auto* source = static_cast<const NanoJ2meTextRequest*>(data);
+    TextRequest request;
+    request.id = source->id;
+    request.constraints = source->constraints;
+    request.maxLength = source->maxLength;
+    request.multiline = source->multiline != 0;
+    if (source->text != nullptr && source->length > 0) {
+        request.text.assign(source->text, source->text + source->length);
+    }
+    std::lock_guard<std::mutex> lock(coreEventsMutex);
+    textRequest = std::move(request);
+    textRequestPending = true;
+    pendingCoreEvents.store(true, std::memory_order_release);
+    return true;
 }
 
 void Environment::callback_retro_log(enum retro_log_level level, const char *fmt, ...) {
@@ -867,6 +919,24 @@ bool Environment::handle_callback_environment(unsigned cmd, void *data) {
             throttleState->rate = fastForwardRate;
             return true;
         }
+
+        case RETRO_ENVIRONMENT_GET_FASTFORWARDING:
+            if (data == nullptr || !answersFastForwarding) {
+                LOGV("callback environment has been called: %u", cmd);
+                return false;
+            }
+            *static_cast<bool*>(data) = fastForwardRate > 0.0f;
+            return true;
+
+        case RETRO_ENVIRONMENT_SET_KEYBOARD_CALLBACK: {
+            LOGV("callback environment has been called: %u", cmd);
+            const auto* keyboard = static_cast<const struct retro_keyboard_callback*>(data);
+            keyboardCallback = keyboard != nullptr ? keyboard->callback : nullptr;
+            return false;
+        }
+
+        case NANO_J2ME_SET_TEXT_REQUEST:
+            return environment_handle_set_text_request(data);
 
         default:
             LOGV("callback environment has been called: %u", cmd);

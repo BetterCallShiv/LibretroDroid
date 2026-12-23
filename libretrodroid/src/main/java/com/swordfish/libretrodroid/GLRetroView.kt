@@ -529,6 +529,10 @@ class GLRetroView(
         return coreEventsChannel.receiveAsFlow()
     }
 
+    override fun sendCoreText(requestId: Int, text: String) {
+        queueEvent { LibretroDroid.setCoreText(requestId, text) }
+    }
+
     override fun getRumbleEvents(): Flow<RumbleEvent> {
         return rumbleEventsSubject
     }
@@ -850,6 +854,16 @@ class GLRetroView(
 
     private fun sendCoreShutdown() {
         coreEventsChannel.trySend(CoreEvent.Shutdown)
+    }
+
+    private fun sendCoreTextRequest(id: Int, constraints: Int, maxLength: Int, multiline: Boolean, text: String) {
+        coreEventsChannel.trySend(
+            if (id == 0) {
+                CoreEvent.TextRequestEnded
+            } else {
+                CoreEvent.TextRequest(id, constraints, maxLength, multiline, text)
+            }
+        )
     }
 
     @Suppress("DEPRECATION")

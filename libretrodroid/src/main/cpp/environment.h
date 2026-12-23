@@ -80,11 +80,23 @@ public:
         int progress = -1;
     };
 
+    struct TextRequest {
+        unsigned id = 0;
+        unsigned constraints = 0;
+        int maxLength = 0;
+        bool multiline = false;
+        std::u16string text;
+    };
+
     bool hasPendingCoreEvents() const { return pendingCoreEvents.load(std::memory_order_acquire); }
     void setFastForwardRate(float rate) { fastForwardRate = rate; }
+    void setAnswersFastForwarding(bool answers) { answersFastForwarding = answers; }
+    void setAnswersTextRequests(bool answers) { answersTextRequests = answers; }
+    retro_keyboard_event_t getKeyboardCallback() const { return keyboardCallback; }
     bool isCoreShutdownRequested() const { return coreShutdownRequested.load(std::memory_order_acquire); }
     std::vector<CoreMessage> takeCoreMessages();
     bool takeShutdownRequest();
+    bool takeTextRequest(TextRequest& request);
 
 private:
     Environment() {}
@@ -183,6 +195,7 @@ private:
     bool environment_handle_get_microphone_interface(struct retro_microphone_interface* microphone_interface);
     bool environment_handle_get_sensor_interface(struct retro_sensor_interface* sensor_interface);
     void queueCoreMessage(CoreMessage message);
+    bool environment_handle_set_text_request(const void* data);
 
 private:
     retro_hw_context_reset_t hw_context_reset = nullptr;
@@ -204,9 +217,14 @@ private:
     std::mutex coreEventsMutex;
     std::vector<CoreMessage> pendingCoreMessages;
     bool shutdownRequested = false;
+    bool textRequestPending = false;
+    TextRequest textRequest;
     std::atomic<bool> pendingCoreEvents { false };
     std::atomic<bool> coreShutdownRequested { false };
     float fastForwardRate = 0.0f;
+    bool answersFastForwarding = false;
+    bool answersTextRequests = false;
+    retro_keyboard_event_t keyboardCallback = nullptr;
 
     int pixelFormat = RETRO_PIXEL_FORMAT_RGB565;
     unsigned hwGLESMajorVersion = 3;
