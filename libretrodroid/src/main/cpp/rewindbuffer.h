@@ -21,6 +21,7 @@ public:
     void onFrameAdvanced(size_t currentStateSize, const uint8_t* rawStateData);
     bool captureState(size_t stateSize, const uint8_t* rawStateData);
 
+    bool isCaptureDue();
     bool shouldCaptureNextFrame(size_t stateSize);
     unsigned int computeAdaptiveInterval(size_t stateSize) const;
 

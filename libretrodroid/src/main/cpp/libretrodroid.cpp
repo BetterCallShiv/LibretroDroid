@@ -1060,6 +1060,11 @@ bool LibretroDroid::stepFrame() {
         if (audio) {
             audio->setMuted(false);
         }
+        if (reportsFastForward) {
+            Environment::getInstance().setFastForwardRate(
+                frameSpeed > 1 ? static_cast<float>(currentContentFps * frameSpeed) : 0.0f
+            );
+        }
         for (size_t i = 0; i < frames * frameSpeed; i++) {
             if (graphicsApi == GraphicsApi::VULKAN) {
                 runVulkanCoreFrame(i + 1 == frames * frameSpeed);
@@ -1070,7 +1075,8 @@ bool LibretroDroid::stepFrame() {
         }
         flushSingleAudioSamples();
 
-        if (rewindBuffer.isEnabled() && !RetroAchievementsManager::getInstance().isHardcoreEnabled()) {
+        if (rewindBuffer.isEnabled() && !RetroAchievementsManager::getInstance().isHardcoreEnabled() &&
+            rewindBuffer.isCaptureDue()) {
             size_t serializeSize = core->retro_serialize_size();
             if (rewindBuffer.shouldCaptureNextFrame(serializeSize)) {
                 if (rewindCaptureScratch.size() != serializeSize) {
@@ -1486,6 +1492,7 @@ void LibretroDroid::clearRequiresVideoRefresh() {
 namespace {
 
 const char* const DOLPHIN_LIBRARY_NAME = "dolphin-emu";
+const char* const DOSBOX_PURE_LIBRARY_NAME = "DOSBox-pure";
 const double DOLPHIN_MAX_FIELD_RATE = 60.0;
 const char* const CORE_EVENT_SETTER_SYMBOL = "retro_armsx2_set_frame_callback";
 
@@ -1498,6 +1505,7 @@ void LibretroDroid::afterGameLoad() {
     bool isDolphin = identityName == DOLPHIN_LIBRARY_NAME;
     geometryUpdatesCarryTiming = isDolphin;
     buttonsReadAsAnalog = isDolphin;
+    reportsFastForward = identityName == DOSBOX_PURE_LIBRARY_NAME;
 
     struct retro_system_av_info system_av_info {};
     core->retro_get_system_av_info(&system_av_info);

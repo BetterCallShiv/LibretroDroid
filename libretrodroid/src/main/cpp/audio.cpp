@@ -96,7 +96,8 @@ bool Audio::initializeStreamLocked() {
                 );
             }
         }
-        fifoBuffer = std::make_unique<oboe::FifoBuffer>(sizeof(int16_t) * 2, audioBufferSizeFrames);
+        baseCapacityFrames = audioBufferSizeFrames;
+        fifoBuffer = std::make_unique<oboe::FifoBuffer>(sizeof(int16_t) * 2, audioBufferSizeFrames * MAX_BUFFER_SPEED);
         latencyTuner = audioLatencySettings->useLowLatencyStream
             ? std::make_unique<oboe::LatencyTuner>(*stream)
             : nullptr;
@@ -148,6 +149,10 @@ int32_t Audio::computeAudioBufferSize() {
     LOGI("Average audio latency set to: %f ms", maxLatency * 0.5);
     double sampleRateDivisor = 1000.0 / maxLatency;
     return std::max(roundToEven(static_cast<int32_t>(std::lround(inputSampleRate / sampleRateDivisor))), 64);
+}
+
+int32_t Audio::computeBufferCapacity(double speed) const {
+    return static_cast<int32_t>(baseCapacityFrames * std::clamp(speed, 1.0, static_cast<double>(MAX_BUFFER_SPEED)));
 }
 
 double Audio::computeMaximumLatency() const {
@@ -208,11 +213,49 @@ void Audio::write(const int16_t *data, size_t frames) {
     }
 
     int32_t requested = static_cast<int32_t>(frames);
-    fifoBuffer->write(data, requested);
+    int32_t capacity = computeBufferCapacity(playbackSpeed.load(std::memory_order_acquire));
+    int32_t room = capacity - static_cast<int32_t>(fifoBuffer->getFullFramesAvailable());
+    if (fifoBuffer->write(data, std::min(requested, room)) < requested) {
+        trackFastForwardGlitch(overrunGlitches);
+    }
 }
 
 void Audio::setPlaybackSpeed(const double newPlaybackSpeed) {
-    playbackSpeed.store(newPlaybackSpeed, std::memory_order_relaxed);
+    double previousSpeed = playbackSpeed.exchange(newPlaybackSpeed, std::memory_order_relaxed);
+    if (previousSpeed != newPlaybackSpeed) {
+        int64_t nowNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()
+        ).count();
+        fastForwardSessionNs.store(newPlaybackSpeed > 1.0 ? nowNs : 0, std::memory_order_release);
+    }
+}
+
+bool Audio::isFastForwardMuted() const {
+    int64_t sessionNs = fastForwardSessionNs.load(std::memory_order_acquire);
+    return sessionNs != 0 && mutedFastForwardSessionNs.load(std::memory_order_acquire) == sessionNs;
+}
+
+void Audio::trackFastForwardGlitch(GlitchCounter& counter) {
+    int64_t sessionNs = fastForwardSessionNs.load(std::memory_order_acquire);
+    if (sessionNs == 0 || mutedFastForwardSessionNs.load(std::memory_order_acquire) == sessionNs) {
+        return;
+    }
+    int64_t nowNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()
+    ).count();
+    if (nowNs - sessionNs < FAST_FORWARD_SETTLE_NS || nowNs - counter.lastGlitchNs < FAST_FORWARD_GLITCH_SPACING_NS) {
+        return;
+    }
+    if (counter.sessionNs != sessionNs || nowNs - counter.windowStartNs > FAST_FORWARD_GLITCH_WINDOW_NS) {
+        counter.sessionNs = sessionNs;
+        counter.windowStartNs = nowNs;
+        counter.count = 0;
+    }
+    counter.lastGlitchNs = nowNs;
+    if (++counter.count >= MAX_FAST_FORWARD_GLITCHES) {
+        LOGI("Fast forward sound muted after %d glitches", counter.count);
+        mutedFastForwardSessionNs.store(sessionNs, std::memory_order_release);
+    }
 }
 
 void Audio::setMuted(bool newMuted) {
@@ -249,6 +292,21 @@ oboe::DataCallbackResult Audio::onAudioReady(oboe::AudioStream *oboeStream, void
         return oboe::DataCallbackResult::Continue;
     }
 
+    if (isFastForwardMuted()) {
+        fifoBuffer->setReadCounter(fifoBuffer->getWriteCounter());
+        if (fastForwardSilenced) {
+            std::memset(outputArray, 0, static_cast<size_t>(numFrames) * 2 * sizeof(int16_t));
+        } else {
+            fadeOutputToSilence(outputArray, 0, numFrames, lastOutputL, lastOutputR);
+            fastForwardSilenced = true;
+        }
+        return oboe::DataCallbackResult::Continue;
+    }
+    if (fastForwardSilenced) {
+        fastForwardSilenced = false;
+        resetPending.store(true, std::memory_order_release);
+    }
+
     if (resetPending.exchange(false, std::memory_order_acq_rel)) {
         resampler.reset();
         errorIntegral = 0.0;
@@ -260,10 +318,24 @@ oboe::DataCallbackResult Audio::onAudioReady(oboe::AudioStream *oboeStream, void
         prebuffering.store(true, std::memory_order_relaxed);
     }
 
-    int32_t capacity = static_cast<int32_t>(fifoBuffer->getBufferCapacityInFrames());
+    double currentSpeed = playbackSpeed.load(std::memory_order_acquire);
+    int32_t capacity = computeBufferCapacity(currentSpeed);
     int32_t available = static_cast<int32_t>(fifoBuffer->getFullFramesAvailable());
 
     int32_t targetPrebuffer = std::max<int32_t>(capacity / 2, 16);
+    if (available > capacity) {
+        fifoBuffer->setReadCounter(fifoBuffer->getWriteCounter() - static_cast<uint64_t>(targetPrebuffer));
+        available = targetPrebuffer;
+        needsFadeIn = true;
+    }
+    bool speedIncreased = currentSpeed > lastCallbackSpeed;
+    lastCallbackSpeed = currentSpeed;
+    if (speedIncreased && available < targetPrebuffer && !prebuffering.load(std::memory_order_relaxed)) {
+        prebuffering.store(true, std::memory_order_relaxed);
+        resetTimeStretchState();
+        fadeOutputToSilence(outputArray, 0, numFrames, lastOutputL, lastOutputR);
+        return oboe::DataCallbackResult::Continue;
+    }
     if (prebuffering.load(std::memory_order_relaxed)) {
         if (available < targetPrebuffer) {
             std::memset(outputArray, 0, static_cast<size_t>(numFrames) * 2 * sizeof(int16_t));
@@ -276,8 +348,7 @@ oboe::DataCallbackResult Audio::onAudioReady(oboe::AudioStream *oboeStream, void
 
     double streamRate = oboeStream != nullptr ? static_cast<double>(oboeStream->getSampleRate()) : 48000.0;
     double dt = streamRate > 0.0 ? static_cast<double>(numFrames) / streamRate : 0.01;
-    double dynamicBufferFactor = computeDynamicBufferConversionFactor(dt, stretchActive);
-    double currentSpeed = playbackSpeed.load(std::memory_order_acquire);
+    double dynamicBufferFactor = computeDynamicBufferConversionFactor(dt, stretchActive, capacity);
     double baseFactor = baseConversionFactor.load(std::memory_order_acquire) * currentSpeed;
     double finalConversionFactor = baseFactor * dynamicBufferFactor;
     bool allowTimeStretch = (currentSpeed > 0.0 && currentSpeed <= 1.05);
@@ -576,8 +647,8 @@ bool Audio::generateStretchHop(oboe::FifoBuffer& fifo, double factor, double tem
     return true;
 }
 
-double Audio::computeDynamicBufferConversionFactor(double dt, bool freezeIntegral) {
-    double framesCapacityInBuffer = fifoBuffer->getBufferCapacityInFrames();
+double Audio::computeDynamicBufferConversionFactor(double dt, bool freezeIntegral, int32_t capacity) {
+    double framesCapacityInBuffer = capacity;
     double framesAvailableInBuffer = fifoBuffer->getFullFramesAvailable();
 
     double errorMeasure = (framesCapacityInBuffer - 2.0 * framesAvailableInBuffer) / framesCapacityInBuffer;
@@ -634,6 +705,9 @@ void Audio::applyFadeIn(int16_t* outputArray, int32_t frames) {
 
 void Audio::fadeAndTrackUnderrun(int16_t* outputArray, int32_t startFrame, int32_t numFrames) {
     fadeOutputToSilence(outputArray, startFrame, numFrames, lastOutputL, lastOutputR);
+    if (!needsFadeIn) {
+        trackFastForwardGlitch(underrunGlitches);
+    }
     needsFadeIn = true;
     if (fifoBuffer && fifoBuffer->getFullFramesAvailable() == 0 &&
         ++consecutiveUnderruns >= MAX_UNDERRUN_CALLBACKS_BEFORE_REBUFFER) {

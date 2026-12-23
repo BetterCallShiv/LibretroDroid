@@ -81,6 +81,7 @@ public:
     };
 
     bool hasPendingCoreEvents() const { return pendingCoreEvents.load(std::memory_order_acquire); }
+    void setFastForwardRate(float rate) { fastForwardRate = rate; }
     bool isCoreShutdownRequested() const { return coreShutdownRequested.load(std::memory_order_acquire); }
     std::vector<CoreMessage> takeCoreMessages();
     bool takeShutdownRequest();
@@ -205,6 +206,7 @@ private:
     bool shutdownRequested = false;
     std::atomic<bool> pendingCoreEvents { false };
     std::atomic<bool> coreShutdownRequested { false };
+    float fastForwardRate = 0.0f;
 
     int pixelFormat = RETRO_PIXEL_FORMAT_RGB565;
     unsigned hwGLESMajorVersion = 3;

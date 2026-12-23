@@ -40,6 +40,26 @@ void xorInPlace(uint8_t* dst, const uint8_t* mask, size_t size) {
     }
 }
 
+constexpr size_t BLOCK_SIZE = 256;
+
+size_t blockMapSize(size_t size) {
+    const size_t blocks = (size + BLOCK_SIZE - 1) / BLOCK_SIZE;
+    return (blocks + 7) / 8;
+}
+
+template <typename Visitor>
+void forEachChangedBlock(const uint8_t* map, size_t size, Visitor visit) {
+    const size_t mapSize = blockMapSize(size);
+    for (size_t i = 0; i < mapSize; ++i) {
+        if (map[i] == 0) continue;
+        for (size_t bit = 0; bit < 8; ++bit) {
+            if ((map[i] & (1u << bit)) == 0) continue;
+            const size_t offset = (i * 8 + bit) * BLOCK_SIZE;
+            visit(offset, std::min(BLOCK_SIZE, size - offset));
+        }
+    }
+}
+
 } // namespace
 
 void RewindBuffer::configure(
@@ -94,6 +114,17 @@ unsigned int RewindBuffer::computeAdaptiveInterval(size_t currentSize) const {
     return baseIntervalFrames;
 }
 
+bool RewindBuffer::isCaptureDue() {
+    if (!enabled.load(std::memory_order_acquire)) {
+        return false;
+    }
+    if (anchorState.empty() || framesSinceCapture + 1 >= computeAdaptiveInterval(stateSize)) {
+        return true;
+    }
+    framesSinceCapture++;
+    return false;
+}
+
 bool RewindBuffer::shouldCaptureNextFrame(size_t currentSize) {
     if (!enabled.load(std::memory_order_acquire) || currentSize == 0 || currentSize > maxSingleStateBytes) {
         return false;
@@ -135,7 +166,9 @@ bool RewindBuffer::captureState(size_t currentSize, const uint8_t* rawStateData)
 
     deltas.push_back(std::move(compressed));
     totalStoredBytes += deltas.back().size();
-    std::memcpy(anchorState.data(), rawStateData, currentSize);
+    forEachChangedBlock(xorScratch.data(), currentSize, [&](size_t offset, size_t length) {
+        std::memcpy(anchorState.data() + offset, rawStateData + offset, length);
+    });
     rewindFrameAccumulator = 0;
     evictIfNeeded();
     return true;
@@ -189,50 +222,80 @@ bool RewindBuffer::compressXor(
     size_t size,
     std::vector<uint8_t>& outCompressed
 ) {
-    if (xorScratch.size() != size) {
-        xorScratch.resize(size);
+    const size_t mapSize = blockMapSize(size);
+    if (xorScratch.size() < mapSize + size) {
+        xorScratch.resize(mapSize + size);
     }
-    xorBuffers(current, previous, xorScratch.data(), size);
+    std::memset(xorScratch.data(), 0, mapSize);
 
-    uLongf bound = compressBound(static_cast<uLong>(size));
-    if (compressScratch.size() < bound) {
-        compressScratch.resize(bound);
+    size_t rawSize = mapSize;
+    for (size_t offset = 0, block = 0; offset < size; offset += BLOCK_SIZE, ++block) {
+        const size_t length = std::min(BLOCK_SIZE, size - offset);
+        if (std::memcmp(current + offset, previous + offset, length) == 0) continue;
+        xorScratch[block / 8] |= static_cast<uint8_t>(1u << (block % 8));
+        xorBuffers(current + offset, previous + offset, xorScratch.data() + rawSize, length);
+        rawSize += length;
     }
 
-    uLongf destLen = bound;
+    uLongf destLen = compressBound(static_cast<uLong>(rawSize));
+    if (compressScratch.size() < destLen) {
+        compressScratch.resize(destLen);
+    }
     int res = compress2(
         compressScratch.data(),
         &destLen,
         xorScratch.data(),
-        static_cast<uLong>(size),
+        static_cast<uLong>(rawSize),
         Z_BEST_SPEED
     );
     if (res != Z_OK) {
         return false;
     }
 
-    outCompressed.assign(compressScratch.data(), compressScratch.data() + destLen);
+    outCompressed.resize(sizeof(rawSize) + destLen);
+    std::memcpy(outCompressed.data(), &rawSize, sizeof(rawSize));
+    std::memcpy(outCompressed.data() + sizeof(rawSize), compressScratch.data(), destLen);
     return true;
 }
 
 bool RewindBuffer::decompressAndXor(const std::vector<uint8_t>& compressed, std::vector<uint8_t>& inOutState) const {
-    if (inOutState.size() != stateSize || stateSize == 0) {
+    size_t rawSize = 0;
+    if (inOutState.size() != stateSize || stateSize == 0 || compressed.size() <= sizeof(rawSize)) {
+        return false;
+    }
+    std::memcpy(&rawSize, compressed.data(), sizeof(rawSize));
+    const size_t mapSize = blockMapSize(stateSize);
+    if (rawSize < mapSize || rawSize > mapSize + stateSize) {
         return false;
     }
 
-    std::vector<uint8_t> decoded(stateSize);
-    uLongf destLen = static_cast<uLongf>(stateSize);
+    std::vector<uint8_t> decoded(rawSize);
+    uLongf destLen = static_cast<uLongf>(rawSize);
     int res = uncompress(
         decoded.data(),
         &destLen,
-        compressed.data(),
-        static_cast<uLong>(compressed.size())
+        compressed.data() + sizeof(rawSize),
+        static_cast<uLong>(compressed.size() - sizeof(rawSize))
     );
-    if (res != Z_OK || destLen != stateSize) {
+    if (res != Z_OK || destLen != rawSize) {
         return false;
     }
 
-    xorInPlace(inOutState.data(), decoded.data(), stateSize);
+    size_t expectedSize = mapSize;
+    bool blocksInside = true;
+    forEachChangedBlock(decoded.data(), stateSize, [&](size_t offset, size_t length) {
+        blocksInside = blocksInside && offset < stateSize;
+        expectedSize += length;
+    });
+    if (!blocksInside || expectedSize != rawSize) {
+        return false;
+    }
+
+    size_t position = mapSize;
+    forEachChangedBlock(decoded.data(), stateSize, [&](size_t offset, size_t length) {
+        xorInPlace(inOutState.data() + offset, decoded.data() + position, length);
+        position += length;
+    });
     return true;
 }
 

@@ -261,6 +261,7 @@ void Environment::deinitialize() {
         pendingCoreEvents.store(false, std::memory_order_release);
     }
     coreShutdownRequested.store(false, std::memory_order_release);
+    fastForwardRate = 0.0f;
     libretrodroid::SensorInterface::reset();
 
     gameGeometryUpdated = false;
@@ -854,6 +855,16 @@ bool Environment::handle_callback_environment(unsigned cmd, void *data) {
                 hasMemoryMap = true;
                 memoryMapRevision.fetch_add(1, std::memory_order_acq_rel);
             }
+            return true;
+        }
+
+        case RETRO_ENVIRONMENT_GET_THROTTLE_STATE: {
+            if (data == nullptr || fastForwardRate <= 0.0f) {
+                return false;
+            }
+            auto throttleState = static_cast<struct retro_throttle_state*>(data);
+            throttleState->mode = RETRO_THROTTLE_FAST_FORWARD;
+            throttleState->rate = fastForwardRate;
             return true;
         }
 
