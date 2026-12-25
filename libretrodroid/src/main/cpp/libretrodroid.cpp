@@ -743,16 +743,16 @@ void LibretroDroid::create(
 
     core = std::make_unique<Core>(soFilePath);
 
+    std::for_each(variables.begin(), variables.end(), [&](const Variable& v) {
+        Environment::getInstance().setInitialVariable(v.key, v.value);
+    });
+
     core->retro_set_video_refresh(&callback_hw_video_refresh);
     core->retro_set_environment(&Environment::callback_environment);
     core->retro_set_audio_sample(&callback_audio_sample);
     core->retro_set_audio_sample_batch(&callback_set_audio_sample_batch);
     core->retro_set_input_poll(&callback_retro_set_input_poll);
     core->retro_set_input_state(&callback_set_input_state);
-
-    std::for_each(variables.begin(), variables.end(), [&](const Variable& v) {
-        updateVariable(v);
-    });
 
     core->retro_init();
 

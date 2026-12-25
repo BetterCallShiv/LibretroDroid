@@ -126,6 +126,7 @@ public:
     void deinitialize();
 
     void updateVariable(const std::string &key, const std::string &value);
+    void setInitialVariable(const std::string &key, const std::string &value);
 
     void setLanguage(const std::string &androidLanguage);
 

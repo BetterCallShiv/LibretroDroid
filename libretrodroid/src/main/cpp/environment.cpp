@@ -306,6 +306,18 @@ void Environment::updateVariable(const std::string& key, const std::string& valu
     }
 }
 
+void Environment::setInitialVariable(const std::string& key, const std::string& value) {
+    std::lock_guard<std::mutex> lock(variablesMutex);
+    auto current = variables[key];
+    current.key = key;
+
+    if (value != current.value) {
+        current.value = value;
+        variables[key] = current;
+        LOGI("Initial variable %s: %s", key.c_str(), value.c_str());
+    }
+}
+
 bool Environment::environment_handle_set_variables(const struct retro_variable* received) {
     std::lock_guard<std::mutex> lock(variablesMutex);
     unsigned count = 0;

@@ -59,13 +59,6 @@ private:
         bool useLowLatencyStream;
     };
 
-    struct GlitchCounter {
-        int64_t sessionNs = 0;
-        int64_t windowStartNs = 0;
-        int64_t lastGlitchNs = 0;
-        int32_t count = 0;
-    };
-
     const AudioLatencySettings DEFAULT_LATENCY_SETTINGS { 12, false };
     const AudioLatencySettings LOW_LATENCY_SETTINGS { 6, true };
 
@@ -95,13 +88,11 @@ private:
     static void fadeOutputToSilence(int16_t* outputArray, int32_t startFrame, int32_t numFrames, float& lastL, float& lastR);
     void applyFadeIn(int16_t* outputArray, int32_t frames);
     void fadeAndTrackUnderrun(int16_t* outputArray, int32_t startFrame, int32_t numFrames);
-    void trackFastForwardGlitch(GlitchCounter& counter);
-    bool isFastForwardMuted() const;
     void appendRecentOutput(const int16_t* samples, int32_t frames);
     int32_t pullSourceFrames(oboe::FifoBuffer& fifo, double factor, int32_t targetTotalFrames);
     bool generateStretchHop(oboe::FifoBuffer& fifo, double factor, double tempo);
     void resetTimeStretchState();
-    double computeDynamicBufferConversionFactor(double dt, bool freezeIntegral, int32_t capacity);
+    double computeDynamicBufferConversionFactor(double dt, bool freezeIntegral, int32_t capacity, bool fastForward);
     int32_t computeAudioBufferSize();
     int32_t computeBufferCapacity(double speed) const;
     bool initializeStreamLocked();
@@ -111,7 +102,7 @@ private:
 
 private:
     const double kp = 0.010;
-    const double ki = 0.00003;
+    const double ki = 0.0010;
     const double maxp = 0.005;
     const double maxi = 0.030;
 
@@ -133,16 +124,14 @@ private:
     std::atomic<bool> prebuffering { true };
     std::atomic<bool> resetPending { true };
     std::atomic<bool> muted { false };
-    std::atomic<int64_t> fastForwardSessionNs { 0 };
-    std::atomic<int64_t> mutedFastForwardSessionNs { 0 };
+    std::atomic<uint64_t> writtenFramesTotal { 0 };
 
     static constexpr int64_t CALLBACK_STALL_THRESHOLD_NS = 500000000LL;
     static constexpr int32_t MAX_UNDERRUN_CALLBACKS_BEFORE_REBUFFER = 4;
-    static constexpr int64_t FAST_FORWARD_SETTLE_NS = 500000000LL;
-    static constexpr int64_t FAST_FORWARD_GLITCH_WINDOW_NS = 3000000000LL;
-    static constexpr int64_t FAST_FORWARD_GLITCH_SPACING_NS = 100000000LL;
-    static constexpr int32_t MAX_FAST_FORWARD_GLITCHES = 3;
     static constexpr int32_t MAX_BUFFER_SPEED = 10;
+    static constexpr double FAST_FORWARD_KP = 0.10;
+    static constexpr double FAST_FORWARD_MAX_P = 0.05;
+    static constexpr double FAST_FORWARD_RATE_WINDOW_SEC = 0.08;
     static constexpr int32_t FADE_IN_FRAMES = 128;
     static constexpr int32_t STRETCH_SEQ_FRAMES = 640;
     static constexpr int32_t STRETCH_OVERLAP_FRAMES = 192;
@@ -157,10 +146,12 @@ private:
     float lastOutputR = 0.0f;
     bool needsFadeIn = false;
     int32_t consecutiveUnderruns = 0;
-    GlitchCounter underrunGlitches;
-    GlitchCounter overrunGlitches;
-    bool fastForwardSilenced = false;
     double lastCallbackSpeed = 1.0;
+    double effectiveFastForwardSpeed = 1.0;
+    uint64_t lastObservedWrittenFrames = 0;
+    uint64_t rateWindowInFrames = 0;
+    double rateWindowExpected1x = 0.0;
+    double rateWindowDt = 0.0;
     std::atomic<int64_t> lastCallbackTimeNs { 0 };
     std::atomic<bool> shuttingDown { false };
 
