@@ -20,6 +20,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <cstddef>
+#include <filesystem>
 #include <optional>
 #include <sys/stat.h>
 
@@ -270,7 +271,7 @@ struct retro_vfs_file_handle* VFS::virtualOpen(const char *path, unsigned int mo
 
     LOGV("VFS Virtual file size: %zu", size);
 
-    stream->fd = duplicateFD;
+    stream->fd = 0;
     stream->hints = hints;
     stream->size = size;
     stream->buf = nullptr;
@@ -310,13 +311,14 @@ VFSFile* VFS::findVirtualFileLocked(const char *path) {
     if (path == nullptr) {
         return nullptr;
     }
+    const std::filesystem::path requestedPath(path);
     for (auto& virtualFile : virtualFiles) {
-        if (strcmp(path, virtualFile.getFileName().data()) == 0) {
+        if (requestedPath == std::filesystem::path(virtualFile.getFileName())) {
             return &virtualFile;
         }
     }
     for (auto& virtualFile : tempVirtualFiles) {
-        if (strcmp(path, virtualFile.getFileName().data()) == 0) {
+        if (requestedPath == std::filesystem::path(virtualFile.getFileName())) {
             return &virtualFile;
         }
     }

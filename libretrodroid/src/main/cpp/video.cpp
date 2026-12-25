@@ -257,6 +257,7 @@ void Video::renderFrame(bool forceRender) {
 
     ScopedGLStateGuard stateGuard(hardwareAccelerated, true, isOpenGLES3);
 
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
     glDisable(GL_DEPTH_TEST);
     glDisable(GL_SCISSOR_TEST);
     glDisable(GL_STENCIL_TEST);
