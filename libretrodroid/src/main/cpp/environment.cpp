@@ -302,6 +302,7 @@ void Environment::updateVariable(const std::string& key, const std::string& valu
         current.value = value;
         variables[key] = current;
         dirtyVariables = true;
+        LOGI("Updating variable %s: %s", key.c_str(), value.c_str());
     }
 }
 

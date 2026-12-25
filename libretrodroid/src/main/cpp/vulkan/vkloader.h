@@ -100,6 +100,7 @@ struct VkDeviceFns {
     PFN_vkCmdSetScissor vkCmdSetScissor = nullptr;
     PFN_vkCmdDraw vkCmdDraw = nullptr;
     PFN_vkCmdClearColorImage vkCmdClearColorImage = nullptr;
+    PFN_vkCmdCopyImage vkCmdCopyImage = nullptr;
     PFN_vkCmdCopyImageToBuffer vkCmdCopyImageToBuffer = nullptr;
 
     PFN_vkCreateImage vkCreateImage = nullptr;

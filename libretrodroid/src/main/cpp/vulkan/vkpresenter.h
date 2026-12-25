@@ -62,6 +62,16 @@ private:
         VkFormat format = VK_FORMAT_UNDEFINED;
     };
 
+    struct OwnedImage {
+        VkImage image = VK_NULL_HANDLE;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        VkImageView view = VK_NULL_HANDLE;
+        VkFormat format = VK_FORMAT_UNDEFINED;
+        uint32_t width = 0;
+        uint32_t height = 0;
+        VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    };
+
     struct FrameStats {
         std::vector<uint64_t> stepNs;
         std::vector<uint64_t> acquireNs;
@@ -94,6 +104,15 @@ private:
     bool recordCoreReadback(VkCommandBuffer commandBuffer, const VulkanHwRender::PresentImage& image, ReadbackBuffer& out);
     bool recordSwapchainReadback(VkCommandBuffer commandBuffer, VkImage image, ReadbackBuffer& out);
     void writeReadback(ReadbackBuffer& buffer, const char* name);
+
+    bool ensureCadenceImage(OwnedImage& out, VkFormat format, uint32_t width, uint32_t height);
+    void destroyCadenceImages();
+    void resetCadenceState(bool destroyImages);
+    bool recordCopyToCadenceImage(
+        VkCommandBuffer commandBuffer,
+        const VulkanHwRender::PresentImage& src,
+        OwnedImage& dst
+    );
 
     VulkanContext& context;
     ANativeWindow* window = nullptr;
@@ -161,6 +180,24 @@ private:
 
     int64_t readbackFrame = -1;
     bool readbackDone = false;
+
+    OwnedImage cadenceImages[2] {};
+    int cadencePrevIdx = 0;
+    int cadenceHeldIdx = 1;
+    int cadence = 1;
+    int cadenceStableNd = 0;
+    bool cadencePrevWasNew = false;
+    int cadenceEarlyStreak = 0;
+    bool cadenceHasHeld = false;
+    int cadenceTicksSinceNew = 0;
+    bool cadenceDisabledForFormat = false;
+    VkFormat cadenceFormat = VK_FORMAT_UNDEFINED;
+    uint32_t cadenceWidth = 0;
+    uint32_t cadenceHeight = 0;
+    uint64_t cadenceHoldCount = 0;
+    uint64_t cadenceLockCount = 0;
+    uint64_t cadenceUnlockCount = 0;
+    uint64_t cadenceNewPresented = 0;
 };
 
 }

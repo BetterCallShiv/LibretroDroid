@@ -448,6 +448,7 @@ bool VulkanPresenter::createDeviceObjects() {
 void VulkanPresenter::destroyDeviceObjects() {
     filterChain.destroy();
     immersive.destroy();
+    resetCadenceState(true);
     if (!context.isDeviceAlive()) {
         return;
     }
@@ -778,7 +779,7 @@ bool VulkanPresenter::createSwapchain(const char* reason) {
         fatal = true;
         return false;
     }
-    VkPresentModeKHR requestedMode = lowLatencyRequested ? VK_PRESENT_MODE_MAILBOX_KHR : VK_PRESENT_MODE_FIFO_KHR;
+    VkPresentModeKHR requestedMode = (lowLatencyRequested && cadence == 1) ? VK_PRESENT_MODE_MAILBOX_KHR : VK_PRESENT_MODE_FIFO_KHR;
     if (debugPresentModeSet) {
         requestedMode = debugPresentMode;
     }
@@ -1157,14 +1158,132 @@ VulkanPresenter::FrameResult VulkanPresenter::presentFrame(
     }
 
     bool hasImage = batch.image.set;
+    if (!hasImage) {
+        resetCadenceState(false);
+    }
+    VkImageView drawView = hasImage ? batch.image.image.image_view : VK_NULL_HANDLE;
+    VkImageLayout drawLayout = hasImage ? batch.image.image.image_layout : VK_IMAGE_LAYOUT_UNDEFINED;
+    bool drawNewFrame = batch.newFrame;
+
     bool readback = readbackRequested(batch);
     VkPipelineStageFlags readStage = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
-    if (readback) {
+    if (readback || (hasImage && !cadenceDisabledForFormat && (cadence == 2 || cadenceStableNd >= 6))) {
         readStage |= VK_PIPELINE_STAGE_TRANSFER_BIT;
     }
     bool transfer = hasImage && batch.transfer.needed;
     if (transfer) {
         hwRender.recordOwnershipAcquire(commandBuffer, batch.transfer, readStage);
+    }
+
+    if (hasImage) {
+        VkFormat fmt = batch.image.image.create_info.format;
+        uint32_t imgW = batch.image.width;
+        uint32_t imgH = batch.image.height;
+        if (fmt != cadenceFormat || imgW != cadenceWidth || imgH != cadenceHeight) {
+            resetCadenceState(true);
+            cadenceFormat = fmt;
+            cadenceWidth = imgW;
+            cadenceHeight = imgH;
+            cadenceDisabledForFormat = false;
+        }
+        if (!cadenceDisabledForFormat) {
+            auto copyOrDisable = [&](int idx) -> bool {
+                if (!ensureCadenceImage(cadenceImages[idx], fmt, imgW, imgH)) {
+                    resetCadenceState(true);
+                    cadenceDisabledForFormat = true;
+                    return false;
+                }
+                if (!recordCopyToCadenceImage(commandBuffer, batch.image, cadenceImages[idx])) {
+                    resetCadenceState(true);
+                    cadenceDisabledForFormat = true;
+                    return false;
+                }
+                readStage |= VK_PIPELINE_STAGE_TRANSFER_BIT;
+                return true;
+            };
+            if (cadence == 1) {
+                if (batch.newFrame) {
+                    if (cadencePrevWasNew) {
+                        cadenceStableNd = 0;
+                    }
+                    cadencePrevWasNew = true;
+                    if (cadenceStableNd >= 6) {
+                        copyOrDisable(cadencePrevIdx);
+                    }
+                } else {
+                    if (cadencePrevWasNew) {
+                        cadenceStableNd++;
+                        if (cadenceStableNd >= 10 && cadenceImages[cadencePrevIdx].view != VK_NULL_HANDLE) {
+                            cadence = 2;
+                            cadenceTicksSinceNew = 1;
+                            cadenceEarlyStreak = 0;
+                            cadenceHasHeld = false;
+                            cadenceLockCount++;
+                            if (isMailbox()) {
+                                recreatePending = true;
+                            }
+                            VKLOGI(
+                                "vkpresenter: cadence lock 2 (presentMode=%s -> FIFO)",
+                                presentModeName(swapchainPresentMode)
+                            );
+                        }
+                    } else {
+                        cadenceStableNd = 0;
+                    }
+                    cadencePrevWasNew = false;
+                }
+            } else {
+                cadenceTicksSinceNew++;
+                if (cadenceHasHeld) {
+                    if (batch.newFrame) {
+                        cadence = 1;
+                        cadenceHasHeld = false;
+                        cadenceStableNd = 0;
+                        cadencePrevWasNew = true;
+                        cadenceEarlyStreak = 0;
+                        cadenceUnlockCount++;
+                        if (lowLatencyRequested && !isMailbox()) {
+                            recreatePending = true;
+                        }
+                        VKLOGI("vkpresenter: cadence unlock 1");
+                    } else {
+                        drawView = cadenceImages[cadenceHeldIdx].view;
+                        drawLayout = cadenceImages[cadenceHeldIdx].layout;
+                        drawNewFrame = true;
+                        std::swap(cadencePrevIdx, cadenceHeldIdx);
+                        cadenceHasHeld = false;
+                        cadenceEarlyStreak = 0;
+                        cadenceTicksSinceNew = 0;
+                    }
+                } else {
+                    if (batch.newFrame) {
+                        if (cadenceTicksSinceNew == 1 && cadenceImages[cadencePrevIdx].view != VK_NULL_HANDLE) {
+                            if (copyOrDisable(cadenceHeldIdx)) {
+                                drawView = cadenceImages[cadencePrevIdx].view;
+                                drawLayout = cadenceImages[cadencePrevIdx].layout;
+                                drawNewFrame = false;
+                                cadenceHasHeld = true;
+                                cadenceEarlyStreak = 1;
+                                cadenceHoldCount++;
+                            } else {
+                                cadenceTicksSinceNew = 0;
+                            }
+                        } else {
+                            copyOrDisable(cadencePrevIdx);
+                            cadenceEarlyStreak = 0;
+                            cadenceTicksSinceNew = 0;
+                        }
+                    } else {
+                        cadenceEarlyStreak = 0;
+                        if (cadenceImages[cadencePrevIdx].view != VK_NULL_HANDLE) {
+                            drawView = cadenceImages[cadencePrevIdx].view;
+                            drawLayout = cadenceImages[cadencePrevIdx].layout;
+                            drawNewFrame = false;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     ReadbackBuffer coreReadback;
@@ -1176,13 +1295,13 @@ VulkanPresenter::FrameResult VulkanPresenter::presentFrame(
     if (useFilterChain) {
         fillPushConstants(params, filterTransform);
         filterFrame.slot = batch.slot;
-        filterFrame.sourceView = batch.image.image.image_view;
-        filterFrame.sourceLayout = batch.image.image.image_layout;
+        filterFrame.sourceView = drawView;
+        filterFrame.sourceLayout = drawLayout;
         filterFrame.params = &params;
         filterFrame.finalTransform = filterTransform;
         filterFrame.swapchainExtent = swapchainExtent;
         filterFrame.frameCount = static_cast<uint32_t>(framesPresented % 100000U);
-        filterFrame.newFrame = batch.newFrame;
+        filterFrame.newFrame = drawNewFrame;
         filterChain.recordOffscreen(commandBuffer, filterFrame);
     }
 
@@ -1192,8 +1311,8 @@ VulkanPresenter::FrameResult VulkanPresenter::presentFrame(
         immersive.recordOffscreen(
             commandBuffer,
             batch.slot,
-            batch.image.image.image_view,
-            batch.image.image.image_layout,
+            drawView,
+            drawLayout,
             useFilterChain ? filterChain.sourceLinear() : params.linearFilter,
             params
         );
@@ -1220,8 +1339,8 @@ VulkanPresenter::FrameResult VulkanPresenter::presentFrame(
     } else if (hasImage) {
         VkDescriptorImageInfo imageInfo {};
         imageInfo.sampler = params.linearFilter ? linearSampler : nearestSampler;
-        imageInfo.imageView = batch.image.image.image_view;
-        imageInfo.imageLayout = batch.image.image.image_layout;
+        imageInfo.imageView = drawView;
+        imageInfo.imageLayout = drawLayout;
         VkWriteDescriptorSet write {};
         write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         write.dstSet = descriptorSets[batch.slot];
@@ -1373,6 +1492,21 @@ VulkanPresenter::FrameResult VulkanPresenter::presentFrame(
     }
 
     framesPresented++;
+    if (drawNewFrame) {
+        cadenceNewPresented++;
+    }
+    if (framesPresented % 300 == 0) {
+        VKLOGI(
+            "vkpresenter: pacing frames=%llu new=%llu cadence=%d mode=%s holds=%llu locks=%llu unlocks=%llu",
+            static_cast<unsigned long long>(framesPresented),
+            static_cast<unsigned long long>(cadenceNewPresented),
+            cadence,
+            presentModeName(swapchainPresentMode),
+            static_cast<unsigned long long>(cadenceHoldCount),
+            static_cast<unsigned long long>(cadenceLockCount),
+            static_cast<unsigned long long>(cadenceUnlockCount)
+        );
+    }
 #ifndef NDEBUG
     recordFrameStats(stepNs, acquireNs, hwRender.lastPresentCallNs(), hwRender);
     if (framesPresented % STATS_INTERVAL_FRAMES == 0) {
@@ -1845,11 +1979,247 @@ void VulkanPresenter::writeReadback(ReadbackBuffer& buffer, const char* name) {
 #endif
 }
 
+bool VulkanPresenter::ensureCadenceImage(OwnedImage& out, VkFormat format, uint32_t width, uint32_t height) {
+    if (out.image != VK_NULL_HANDLE && out.view != VK_NULL_HANDLE &&
+        out.format == format && out.width == width && out.height == height) {
+        return true;
+    }
+    if (!context.isDeviceAlive() || width == 0 || height == 0 || format == VK_FORMAT_UNDEFINED) {
+        return false;
+    }
+    VkFormatProperties fmtProps {};
+    context.instance().vkGetPhysicalDeviceFormatProperties(context.physicalDevice(), format, &fmtProps);
+    const VkFormatFeatureFlags neededFeatures = VK_FORMAT_FEATURE_TRANSFER_DST_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+    if ((fmtProps.optimalTilingFeatures & neededFeatures) != neededFeatures) {
+        return false;
+    }
+    const VkDeviceFns& dev = context.device();
+    if (out.view != VK_NULL_HANDLE) {
+        dev.vkDestroyImageView(dev.device, out.view, nullptr);
+    }
+    if (out.image != VK_NULL_HANDLE) {
+        dev.vkDestroyImage(dev.device, out.image, nullptr);
+    }
+    if (out.memory != VK_NULL_HANDLE) {
+        dev.vkFreeMemory(dev.device, out.memory, nullptr);
+    }
+    out = OwnedImage();
+
+    VkImageCreateInfo imgInfo {};
+    imgInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    imgInfo.imageType = VK_IMAGE_TYPE_2D;
+    imgInfo.format = format;
+    imgInfo.extent = {width, height, 1};
+    imgInfo.mipLevels = 1;
+    imgInfo.arrayLayers = 1;
+    imgInfo.samples = VK_SAMPLE_COUNT_1_BIT;
+    imgInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
+    imgInfo.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    imgInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    imgInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (dev.vkCreateImage(dev.device, &imgInfo, nullptr, &out.image) != VK_SUCCESS) {
+        out = OwnedImage();
+        return false;
+    }
+    VkMemoryRequirements req {};
+    dev.vkGetImageMemoryRequirements(dev.device, out.image, &req);
+    VkPhysicalDeviceMemoryProperties memProps {};
+    context.instance().vkGetPhysicalDeviceMemoryProperties(context.physicalDevice(), &memProps);
+    uint32_t typeIndex = UINT32_MAX;
+    for (uint32_t i = 0; i < memProps.memoryTypeCount; i++) {
+        if ((req.memoryTypeBits & (1u << i)) != 0 &&
+            (memProps.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0) {
+            typeIndex = i;
+            break;
+        }
+    }
+    if (typeIndex == UINT32_MAX) {
+        for (uint32_t i = 0; i < memProps.memoryTypeCount; i++) {
+            if ((req.memoryTypeBits & (1u << i)) != 0) {
+                typeIndex = i;
+                break;
+            }
+        }
+    }
+    if (typeIndex == UINT32_MAX) {
+        dev.vkDestroyImage(dev.device, out.image, nullptr);
+        out = OwnedImage();
+        return false;
+    }
+    VkMemoryAllocateInfo allocInfo {};
+    allocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    allocInfo.allocationSize = req.size;
+    allocInfo.memoryTypeIndex = typeIndex;
+    if (dev.vkAllocateMemory(dev.device, &allocInfo, nullptr, &out.memory) != VK_SUCCESS) {
+        dev.vkDestroyImage(dev.device, out.image, nullptr);
+        out = OwnedImage();
+        return false;
+    }
+    if (dev.vkBindImageMemory(dev.device, out.image, out.memory, 0) != VK_SUCCESS) {
+        dev.vkDestroyImage(dev.device, out.image, nullptr);
+        dev.vkFreeMemory(dev.device, out.memory, nullptr);
+        out = OwnedImage();
+        return false;
+    }
+    VkImageViewCreateInfo viewInfo {};
+    viewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    viewInfo.image = out.image;
+    viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    viewInfo.format = format;
+    viewInfo.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    if (dev.vkCreateImageView(dev.device, &viewInfo, nullptr, &out.view) != VK_SUCCESS) {
+        dev.vkDestroyImage(dev.device, out.image, nullptr);
+        dev.vkFreeMemory(dev.device, out.memory, nullptr);
+        out = OwnedImage();
+        return false;
+    }
+    out.format = format;
+    out.width = width;
+    out.height = height;
+    out.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    return true;
+}
+
+void VulkanPresenter::destroyCadenceImages() {
+    if (!context.isDeviceAlive()) {
+        for (OwnedImage& img : cadenceImages) {
+            img = OwnedImage();
+        }
+        return;
+    }
+    const VkDeviceFns& dev = context.device();
+    for (OwnedImage& img : cadenceImages) {
+        if (img.view != VK_NULL_HANDLE) {
+            dev.vkDestroyImageView(dev.device, img.view, nullptr);
+        }
+        if (img.image != VK_NULL_HANDLE) {
+            dev.vkDestroyImage(dev.device, img.image, nullptr);
+        }
+        if (img.memory != VK_NULL_HANDLE) {
+            dev.vkFreeMemory(dev.device, img.memory, nullptr);
+        }
+        img = OwnedImage();
+    }
+}
+
+void VulkanPresenter::resetCadenceState(bool destroyImages) {
+    if (destroyImages) {
+        destroyCadenceImages();
+        cadenceFormat = VK_FORMAT_UNDEFINED;
+        cadenceWidth = 0;
+        cadenceHeight = 0;
+    }
+    cadencePrevIdx = 0;
+    cadenceHeldIdx = 1;
+    cadence = 1;
+    cadenceStableNd = 0;
+    cadencePrevWasNew = false;
+    cadenceEarlyStreak = 0;
+    cadenceHasHeld = false;
+    cadenceTicksSinceNew = 0;
+}
+
+bool VulkanPresenter::recordCopyToCadenceImage(
+    VkCommandBuffer commandBuffer,
+    const VulkanHwRender::PresentImage& src,
+    OwnedImage& dst
+) {
+    if (!src.set || src.width == 0 || src.height == 0 || dst.image == VK_NULL_HANDLE) {
+        return false;
+    }
+    const VkDeviceFns& dev = context.device();
+    VkImageLayout srcLayout = src.image.image_layout;
+    bool keepSrcLayout = srcLayout == VK_IMAGE_LAYOUT_GENERAL || srcLayout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    VkImageLayout copySrcLayout = keepSrcLayout ? srcLayout : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    VkImageSubresourceRange srcRange = src.image.create_info.subresourceRange;
+
+    VkImageMemoryBarrier barriers[2] {};
+    barriers[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    barriers[0].srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+    barriers[0].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    barriers[0].oldLayout = srcLayout;
+    barriers[0].newLayout = copySrcLayout;
+    barriers[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barriers[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barriers[0].image = src.image.create_info.image;
+    barriers[0].subresourceRange = srcRange;
+
+    barriers[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    barriers[1].srcAccessMask = dst.layout == VK_IMAGE_LAYOUT_UNDEFINED ? 0 : VK_ACCESS_SHADER_READ_BIT;
+    barriers[1].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    barriers[1].oldLayout = dst.layout;
+    barriers[1].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    barriers[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barriers[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barriers[1].image = dst.image;
+    barriers[1].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+
+    dev.vkCmdPipelineBarrier(
+        commandBuffer,
+        VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT,
+        0,
+        0, nullptr,
+        0, nullptr,
+        2, barriers
+    );
+
+    VkImageCopy region {};
+    region.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    region.srcSubresource.mipLevel = srcRange.baseMipLevel;
+    region.srcSubresource.baseArrayLayer = srcRange.baseArrayLayer;
+    region.srcSubresource.layerCount = 1;
+    region.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    region.dstSubresource.mipLevel = 0;
+    region.dstSubresource.baseArrayLayer = 0;
+    region.dstSubresource.layerCount = 1;
+    region.extent = {src.width, src.height, 1};
+    dev.vkCmdCopyImage(
+        commandBuffer,
+        src.image.create_info.image,
+        copySrcLayout,
+        dst.image,
+        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        1,
+        &region
+    );
+
+    uint32_t backCount = 0;
+    VkImageMemoryBarrier backBarriers[2] {};
+    if (!keepSrcLayout) {
+        backBarriers[backCount] = barriers[0];
+        backBarriers[backCount].srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        backBarriers[backCount].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        backBarriers[backCount].oldLayout = copySrcLayout;
+        backBarriers[backCount].newLayout = srcLayout;
+        backCount++;
+    }
+    backBarriers[backCount] = barriers[1];
+    backBarriers[backCount].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    backBarriers[backCount].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    backBarriers[backCount].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    backBarriers[backCount].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    backCount++;
+
+    dev.vkCmdPipelineBarrier(
+        commandBuffer,
+        VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+        0,
+        0, nullptr,
+        0, nullptr,
+        backCount, backBarriers
+    );
+    dst.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    return true;
+}
+
 void VulkanPresenter::detachWindow() {
     if (window == nullptr && surfaceHandle == VK_NULL_HANDLE) {
         return;
     }
     stats.lastPresentEndNs = 0;
+    resetCadenceState(false);
     if (context.isDeviceAlive()) {
         waitIdle();
         destroySwapchainResources();

@@ -230,6 +230,7 @@ bool VkLoader::loadDeviceFns(const VkInstanceFns& instanceFns, VkDevice device, 
     LIBRETRODROID_VK_DEVICE(vkCmdSetScissor);
     LIBRETRODROID_VK_DEVICE(vkCmdDraw);
     LIBRETRODROID_VK_DEVICE(vkCmdClearColorImage);
+    LIBRETRODROID_VK_DEVICE(vkCmdCopyImage);
     LIBRETRODROID_VK_DEVICE(vkCmdCopyImageToBuffer);
 
     LIBRETRODROID_VK_DEVICE(vkCreateImage);
