@@ -17,6 +17,7 @@
 
 #include <iostream>
 #include <fstream>
+#include <stdexcept>
 #include <unistd.h>
 
 #include "utils.h"
@@ -37,13 +38,20 @@ Utils::ReadResult Utils::readFileAsBytes(const std::string &filePath) {
 }
 
 Utils::ReadResult Utils::readFileAsBytes(const int fileDescriptor) {
-    FILE* file = fdopen(fileDescriptor, "r");
+    int duplicateFD = dup(fileDescriptor);
+    FILE* file = duplicateFD >= 0 ? fdopen(duplicateFD, "r") : nullptr;
+    if (file == nullptr) {
+        if (duplicateFD >= 0) {
+            close(duplicateFD);
+        }
+        throw std::runtime_error("Cannot open the game file");
+    }
     size_t size = getFileSize(file);
 
     char* bytes = new char[size];
-    fread(bytes, sizeof(char), size, file);
-    close(fileDescriptor);
-    return ReadResult { size, bytes };
+    size_t bytesRead = fread(bytes, sizeof(char), size, file);
+    fclose(file);
+    return ReadResult { bytesRead, bytes };
 }
 
 size_t Utils::getFileSize(FILE* file) {

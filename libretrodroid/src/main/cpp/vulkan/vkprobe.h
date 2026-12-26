@@ -25,6 +25,10 @@ struct VulkanSupportInfo {
     bool timelineSemaphore = false;
     bool externalMemoryHost = false;
     std::string flagSources;
+    std::string driverName;
+    std::string driverInfo;
+    bool customDriverRequested = false;
+    bool customDriverLoaded = false;
 };
 
 struct VulkanProbeDebugHooks {

@@ -2087,6 +2087,13 @@ void VulkanPresenter::destroyCadenceImages() {
         }
         return;
     }
+    bool hasImages = std::any_of(std::begin(cadenceImages), std::end(cadenceImages), [](const OwnedImage& img) {
+        return img.image != VK_NULL_HANDLE;
+    });
+    if (!hasImages) {
+        return;
+    }
+    waitIdle();
     const VkDeviceFns& dev = context.device();
     for (OwnedImage& img : cadenceImages) {
         if (img.view != VK_NULL_HANDLE) {

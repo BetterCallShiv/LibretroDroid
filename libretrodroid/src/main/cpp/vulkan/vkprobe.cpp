@@ -251,11 +251,13 @@ void probeFeatures(
 
 void runProbe(VulkanSupportInfo& info) {
     VulkanProbeDebugHooks hooks = VkProbe::debugHooks();
+    info.customDriverRequested = VkLoader::isCustomDriverConfigured();
 
     bool loaded = hooks.failDlopen ? VkLoader::load(FORCED_DLOPEN_FAILURE_LIBRARY) : VkLoader::load();
     const VkGlobalFns* global = VkLoader::globalFns();
     if (!loaded || global == nullptr) {
-        setFailure(info, "dlopen");
+        std::string reason = VkLoader::lastLoadFailureReason();
+        setFailure(info, !reason.empty() ? reason : "dlopen");
         return;
     }
 
@@ -443,6 +445,38 @@ void runProbe(VulkanSupportInfo& info) {
         setFailure(info, "no-swapchain");
     }
 
+    PFN_vkGetPhysicalDeviceProperties2 getProperties2 = nullptr;
+    if (info.effectiveApiVersion >= VK_API_VERSION_1_1 && fns.vkGetPhysicalDeviceProperties2 != nullptr) {
+        getProperties2 = fns.vkGetPhysicalDeviceProperties2;
+    } else if (enableGpdp2 && fns.vkGetPhysicalDeviceProperties2KHR != nullptr) {
+        getProperties2 = fns.vkGetPhysicalDeviceProperties2KHR;
+    }
+    bool hasDriverProps = info.effectiveApiVersion >= VK_API_VERSION_1_2 ||
+        deviceExtensions.count(VK_KHR_DRIVER_PROPERTIES_EXTENSION_NAME) > 0;
+    if (getProperties2 != nullptr && hasDriverProps) {
+        VkPhysicalDeviceDriverProperties driverProps {};
+        driverProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES;
+        VkPhysicalDeviceProperties2 props2 {};
+        props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        props2.pNext = &driverProps;
+        getProperties2(chosen, &props2);
+        info.driverName = printableName(driverProps.driverName, VK_MAX_DRIVER_NAME_SIZE);
+        info.driverInfo = printableName(driverProps.driverInfo, VK_MAX_DRIVER_INFO_SIZE);
+    }
+
+    if (info.customDriverRequested) {
+        info.customDriverLoaded = VkLoader::isCustomDriverMappedInProcess();
+        if (!info.customDriverLoaded) {
+            VKLOGW(
+                "vkprobe: custom driver %s was NOT mapped (hook fell back to system driver: %s / %s)",
+                VkLoader::customDriverFullPath().c_str(),
+                info.driverName.empty() ? "unknown" : info.driverName.c_str(),
+                info.driverInfo.empty() ? "unknown" : info.driverInfo.c_str()
+            );
+            setFailure(info, "custom-driver-fallback");
+        }
+    }
+
     probeFeatures(info, fns, chosen, deviceExtensions, enableGpdp2);
 
     uint32_t queueFamilyCount = 0;
@@ -472,7 +506,7 @@ void runProbe(VulkanSupportInfo& info) {
 
 void logSummary(const VulkanSupportInfo& info, long long elapsedMicros) {
     VKLOGI(
-        "vkprobe: available=%s reason=%s loader=%s instance=%s device=%s effective=%s name=%s type=%d vendor=0x%04x deviceId=0x%04x driver=0x%08x swapchain=%s storage16=%s storage8=%s float16Int8=%s timelineSemaphore=%s externalMemoryHost=%s time=%lldus",
+        "vkprobe: available=%s reason=%s loader=%s instance=%s device=%s effective=%s name=%s driverName=%s driverInfo=%s customRequested=%s customLoaded=%s type=%d vendor=0x%04x deviceId=0x%04x driver=0x%08x swapchain=%s storage16=%s storage8=%s float16Int8=%s timelineSemaphore=%s externalMemoryHost=%s time=%lldus",
         yesNo(info.available),
         info.failureReason.empty() ? "none" : info.failureReason.c_str(),
         versionString(info.loaderVersion).c_str(),
@@ -480,6 +514,10 @@ void logSummary(const VulkanSupportInfo& info, long long elapsedMicros) {
         versionString(info.deviceApiVersion).c_str(),
         versionString(info.effectiveApiVersion).c_str(),
         info.deviceName.empty() ? "none" : info.deviceName.c_str(),
+        info.driverName.empty() ? "none" : info.driverName.c_str(),
+        info.driverInfo.empty() ? "none" : info.driverInfo.c_str(),
+        yesNo(info.customDriverRequested),
+        yesNo(info.customDriverLoaded),
         info.deviceType,
         info.vendorId,
         info.deviceId,

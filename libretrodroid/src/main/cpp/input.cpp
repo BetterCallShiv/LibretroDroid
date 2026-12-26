@@ -199,6 +199,8 @@ int Input::convertAndroidToLibretroKey(int keyCode) const {
 }
 
 void Input::onKeyEvent(unsigned int port, int action, int keyCode) {
+    if (port >= 4) return;
+
     int retroKeyCode = convertAndroidToLibretroKey(keyCode);
     if (retroKeyCode == UNKNOWN_KEY) {
         return;
@@ -212,6 +214,8 @@ void Input::onKeyEvent(unsigned int port, int action, int keyCode) {
 }
 
 void Input::onMotionEvent(int port, int motionSource, float xAxis, float yAxis) {
+    if (port < 0 || port >= 4) return;
+
     switch (motionSource) {
         case Input::MOTION_SOURCE_DPAD:
             pads[port].dpadXAxis = (int) round(xAxis);

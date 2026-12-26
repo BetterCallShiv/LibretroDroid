@@ -19,6 +19,10 @@ data class VulkanSupportInfo(
     val timelineSemaphore: Boolean,
     val externalMemoryHost: Boolean,
     val flagSources: String,
+    val driverName: String = "",
+    val driverInfo: String = "",
+    val customDriverRequested: Boolean = false,
+    val customDriverLoaded: Boolean = false,
 ) {
     companion object {
         fun versionName(version: Int): String {

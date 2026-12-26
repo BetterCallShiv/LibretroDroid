@@ -1,8 +1,19 @@
 #include "vkloader.h"
 
 #include <dlfcn.h>
+#include <limits.h>
+#include <stdlib.h>
+
 #include <algorithm>
+#include <cstring>
+#include <fstream>
 #include <mutex>
+#include <string>
+
+#if defined(LIBRETRODROID_HAS_ADRENOTOOLS) && LIBRETRODROID_HAS_ADRENOTOOLS
+#include <android/api-level.h>
+#include <adrenotools/driver.h>
+#endif
 
 namespace libretrodroid {
 
@@ -15,7 +26,57 @@ struct LoaderState {
     void* handle = nullptr;
     VkGlobalFns fns;
     uint32_t loaderVersion = VK_API_VERSION_1_0;
+    VkCustomDriverConfig customConfig;
+    std::string lastFailureReason;
 };
+
+std::string normalizeDriverDir(std::string dir) {
+    if (!dir.empty() && dir.back() != '/') {
+        dir.push_back('/');
+    }
+    return dir;
+}
+
+std::string normalizeRedirectDir(std::string dir) {
+    while (dir.size() > 1 && dir.back() == '/') {
+        dir.pop_back();
+    }
+    return dir;
+}
+
+std::string trimWhitespace(const std::string& input) {
+    size_t start = 0;
+    while (start < input.size() && (input[start] == ' ' || input[start] == '\t' || input[start] == '\r' || input[start] == '\n')) {
+        start++;
+    }
+    size_t end = input.size();
+    while (end > start && (input[end - 1] == ' ' || input[end - 1] == '\t' || input[end - 1] == '\r' || input[end - 1] == '\n')) {
+        end--;
+    }
+    return input.substr(start, end - start);
+}
+
+std::string extractMapsPath(const std::string& line) {
+    size_t pos = 0;
+    for (int col = 0; col < 5; col++) {
+        while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t')) {
+            pos++;
+        }
+        while (pos < line.size() && line[pos] != ' ' && line[pos] != '\t') {
+            pos++;
+        }
+    }
+    if (pos >= line.size()) {
+        return {};
+    }
+    std::string path = trimWhitespace(line.substr(pos));
+    const std::string deletedSuffix = " (deleted)";
+    if (path.size() > deletedSuffix.size() &&
+        path.compare(path.size() - deletedSuffix.size(), deletedSuffix.size(), deletedSuffix) == 0) {
+        path.erase(path.size() - deletedSuffix.size());
+    }
+    return path;
+}
 
 LoaderState& loaderState() {
     static LoaderState state;
@@ -50,6 +111,108 @@ bool resolveDeviceFn(PFN_vkGetDeviceProcAddr getProcAddr, VkDevice device, const
 
 const char* const VkLoader::LIBRARY_NAME = "libvulkan.so";
 
+bool VkLoader::isCustomDriverSupported() {
+#if defined(LIBRETRODROID_HAS_ADRENOTOOLS) && LIBRETRODROID_HAS_ADRENOTOOLS
+    return android_get_device_api_level() >= 28;
+#else
+    return false;
+#endif
+}
+
+bool VkLoader::configureCustomDriver(const VkCustomDriverConfig& config) {
+    LoaderState& state = loaderState();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    VkCustomDriverConfig normalized = config;
+    normalized.customDriverDir = normalizeDriverDir(std::move(normalized.customDriverDir));
+    normalized.fileRedirectDir = normalizeRedirectDir(std::move(normalized.fileRedirectDir));
+    normalized.tmpLibDir = normalizeRedirectDir(std::move(normalized.tmpLibDir));
+    normalized.hookLibDir = normalizeRedirectDir(std::move(normalized.hookLibDir));
+    if (state.attempted) {
+        bool sameConfig = state.loaded &&
+            state.customConfig.enabled == normalized.enabled &&
+            state.customConfig.hookLibDir == normalized.hookLibDir &&
+            state.customConfig.tmpLibDir == normalized.tmpLibDir &&
+            state.customConfig.customDriverDir == normalized.customDriverDir &&
+            state.customConfig.customDriverName == normalized.customDriverName &&
+            state.customConfig.fileRedirectDir == normalized.fileRedirectDir &&
+            state.customConfig.enableFileRedirect == normalized.enableFileRedirect;
+        if (sameConfig) {
+            return true;
+        }
+        VKLOGW("vkloader: cannot configure custom driver after loader init");
+        return false;
+    }
+    state.customConfig = std::move(normalized);
+    VKLOGI(
+        "vkloader: configured custom driver enabled=%s dir=%s name=%s redirect=%s",
+        state.customConfig.enabled ? "yes" : "no",
+        state.customConfig.customDriverDir.c_str(),
+        state.customConfig.customDriverName.c_str(),
+        state.customConfig.enableFileRedirect ? state.customConfig.fileRedirectDir.c_str() : "off"
+    );
+    return true;
+}
+
+void VkLoader::clearCustomDriverConfig() {
+    LoaderState& state = loaderState();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    if (state.attempted) {
+        VKLOGW("vkloader: cannot clear custom driver config after loader init");
+        return;
+    }
+    state.customConfig = VkCustomDriverConfig();
+}
+
+bool VkLoader::isCustomDriverConfigured() {
+    LoaderState& state = loaderState();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    return state.customConfig.enabled;
+}
+
+std::string VkLoader::customDriverFullPath() {
+    LoaderState& state = loaderState();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    if (!state.customConfig.enabled) {
+        return {};
+    }
+    return state.customConfig.customDriverDir + state.customConfig.customDriverName;
+}
+
+bool VkLoader::isCustomDriverMappedInProcess() {
+    const std::string targetPath = customDriverFullPath();
+    if (targetPath.empty()) {
+        return false;
+    }
+    std::string resolvedPath;
+    char resolvedBuf[PATH_MAX] = {};
+    if (realpath(targetPath.c_str(), resolvedBuf) != nullptr) {
+        resolvedPath = resolvedBuf;
+    }
+
+    std::ifstream maps("/proc/self/maps");
+    if (!maps.is_open()) {
+        VKLOGW("vkloader: failed to open /proc/self/maps while verifying custom driver");
+        return false;
+    }
+    std::string line;
+    while (std::getline(maps, line)) {
+        std::string mappedPath = extractMapsPath(line);
+        if (mappedPath.empty()) {
+            continue;
+        }
+        if (mappedPath == targetPath || (!resolvedPath.empty() && mappedPath == resolvedPath)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::string VkLoader::lastLoadFailureReason() {
+    LoaderState& state = loaderState();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    return state.lastFailureReason;
+}
+
 bool VkLoader::load() {
     return load(LIBRARY_NAME);
 }
@@ -61,18 +224,75 @@ bool VkLoader::load(const char* libraryName) {
         return state.loaded;
     }
     state.attempted = true;
+    state.lastFailureReason.clear();
 
-    void* handle = dlopen(libraryName, RTLD_NOW | RTLD_LOCAL);
-    if (handle == nullptr) {
-        const char* error = dlerror();
-        VKLOGE("vkloader: dlopen %s failed: %s", libraryName, error != nullptr ? error : "unknown");
+    const bool useCustomDriver = state.customConfig.enabled &&
+        (libraryName == nullptr || std::strcmp(libraryName, LIBRARY_NAME) == 0);
+    const char* effectiveLibraryLabel = libraryName != nullptr ? libraryName : LIBRARY_NAME;
+    void* handle = nullptr;
+
+    if (useCustomDriver) {
+#if defined(LIBRETRODROID_HAS_ADRENOTOOLS) && LIBRETRODROID_HAS_ADRENOTOOLS
+        const VkCustomDriverConfig& cfg = state.customConfig;
+        if (cfg.hookLibDir.empty() || cfg.customDriverDir.empty() || cfg.customDriverName.empty()) {
+            state.lastFailureReason = "adrenotools-invalid-config";
+            VKLOGE("vkloader: invalid custom driver config (missing hook/driver path)");
+            return false;
+        }
+        int featureFlags = ADRENOTOOLS_DRIVER_CUSTOM;
+        const char* redirectPtr = nullptr;
+        if (cfg.enableFileRedirect && !cfg.fileRedirectDir.empty()) {
+            featureFlags |= ADRENOTOOLS_DRIVER_FILE_REDIRECT;
+            redirectPtr = cfg.fileRedirectDir.c_str();
+        }
+        const char* tmpPtr = cfg.tmpLibDir.empty() ? nullptr : cfg.tmpLibDir.c_str();
+
+        handle = adrenotools_open_libvulkan(
+            RTLD_NOW | RTLD_LOCAL,
+            featureFlags,
+            tmpPtr,
+            cfg.hookLibDir.c_str(),
+            cfg.customDriverDir.c_str(),
+            cfg.customDriverName.c_str(),
+            redirectPtr,
+            nullptr
+        );
+        if (handle == nullptr) {
+            state.lastFailureReason = "adrenotools-open-failed";
+            VKLOGE(
+                "vkloader: adrenotools_open_libvulkan failed for %s%s (hookDir=%s redirect=%s)",
+                cfg.customDriverDir.c_str(),
+                cfg.customDriverName.c_str(),
+                cfg.hookLibDir.c_str(),
+                redirectPtr != nullptr ? redirectPtr : "none"
+            );
+            return false;
+        }
+        VKLOGI(
+            "vkloader: opened adrenotools handle for %s%s",
+            cfg.customDriverDir.c_str(),
+            cfg.customDriverName.c_str()
+        );
+#else
+        state.lastFailureReason = "adrenotools-unsupported-abi";
+        VKLOGE("vkloader: custom Vulkan drivers are not supported on this ABI");
         return false;
+#endif
+    } else {
+        handle = dlopen(effectiveLibraryLabel, RTLD_NOW | RTLD_LOCAL);
+        if (handle == nullptr) {
+            const char* error = dlerror();
+            state.lastFailureReason = "dlopen";
+            VKLOGE("vkloader: dlopen %s failed: %s", effectiveLibraryLabel, error != nullptr ? error : "unknown");
+            return false;
+        }
     }
     state.handle = handle;
 
     auto getProcAddr = reinterpret_cast<PFN_vkGetInstanceProcAddr>(dlsym(handle, "vkGetInstanceProcAddr"));
     if (getProcAddr == nullptr) {
-        VKLOGE("vkloader: vkGetInstanceProcAddr not exported by %s", libraryName);
+        state.lastFailureReason = "dlsym-vkGetInstanceProcAddr";
+        VKLOGE("vkloader: vkGetInstanceProcAddr not exported by %s", effectiveLibraryLabel);
         return false;
     }
 
@@ -83,6 +303,7 @@ bool VkLoader::load(const char* libraryName) {
     LIBRETRODROID_VK_GLOBAL(vkEnumerateInstanceLayerProperties);
     LIBRETRODROID_VK_GLOBAL(vkCreateInstance);
     if (!ok) {
+        state.lastFailureReason = "global-functions";
         return false;
     }
 
@@ -94,6 +315,7 @@ bool VkLoader::load(const char* libraryName) {
     if (fns.vkEnumerateInstanceVersion != nullptr) {
         VkResult result = fns.vkEnumerateInstanceVersion(&version);
         if (result != VK_SUCCESS) {
+            state.lastFailureReason = "enumerate-instance-version";
             VKLOGE("vkloader: vkEnumerateInstanceVersion failed: %d", result);
             return false;
         }
@@ -104,8 +326,9 @@ bool VkLoader::load(const char* libraryName) {
     state.loaded = true;
 
     VKLOGI(
-        "vkloader: loaded %s, loader version %u.%u.%u (vkEnumerateInstanceVersion %s)",
-        libraryName,
+        "vkloader: loaded %s (%s), loader version %u.%u.%u (vkEnumerateInstanceVersion %s)",
+        effectiveLibraryLabel,
+        useCustomDriver ? "adrenotools" : "system",
         VK_API_VERSION_MAJOR(version),
         VK_API_VERSION_MINOR(version),
         VK_API_VERSION_PATCH(version),

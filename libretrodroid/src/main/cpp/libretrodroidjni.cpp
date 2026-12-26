@@ -48,6 +48,7 @@
 #include "sevenzip.h"
 #include "chdreader.h"
 #include "utils/jnistring.h"
+#include "vulkan/vkloader.h"
 #include "vulkan/vkprobe.h"
 #include "vulkan/vkcontext.h"
 #include "vulkan/vkpresenter.h"
@@ -1555,6 +1556,49 @@ JNIEXPORT jobjectArray JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_ex
     return result;
 }
 
+JNIEXPORT jboolean JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_isCustomVulkanDriverSupported(
+    JNIEnv* env,
+    jclass obj
+) {
+    return VkLoader::isCustomDriverSupported() ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_configureCustomVulkanDriver(
+    JNIEnv* env,
+    jclass obj,
+    jstring hookLibDir,
+    jstring tmpLibDir,
+    jstring customDriverDir,
+    jstring customDriverName,
+    jstring fileRedirectDir,
+    jboolean enableFileRedirect
+) {
+    try {
+        VkCustomDriverConfig config;
+        config.enabled = true;
+        config.hookLibDir = hookLibDir != nullptr ? JniString(env, hookLibDir).stdString() : std::string();
+        config.tmpLibDir = tmpLibDir != nullptr ? JniString(env, tmpLibDir).stdString() : std::string();
+        config.customDriverDir = customDriverDir != nullptr ? JniString(env, customDriverDir).stdString() : std::string();
+        config.customDriverName = customDriverName != nullptr ? JniString(env, customDriverName).stdString() : std::string();
+        config.fileRedirectDir = fileRedirectDir != nullptr ? JniString(env, fileRedirectDir).stdString() : std::string();
+        config.enableFileRedirect = enableFileRedirect == JNI_TRUE;
+        return VkLoader::configureCustomDriver(config) ? JNI_TRUE : JNI_FALSE;
+    } catch (std::exception& exception) {
+        LOGE("Error in configureCustomVulkanDriver: %s", exception.what());
+        return JNI_FALSE;
+    } catch (...) {
+        LOGE("Error in configureCustomVulkanDriver");
+        return JNI_FALSE;
+    }
+}
+
+JNIEXPORT void JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_clearCustomVulkanDriver(
+    JNIEnv* env,
+    jclass obj
+) {
+    VkLoader::clearCustomDriverConfig();
+}
+
 JNIEXPORT jobject JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_queryVulkanSupport(
     JNIEnv* env,
     jclass obj
@@ -1571,7 +1615,7 @@ JNIEXPORT jobject JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_queryVu
         jmethodID ctor = env->GetMethodID(
             infoClass,
             "<init>",
-            "(ZLjava/lang/String;IIIIJIIILjava/lang/String;ZZZZZZLjava/lang/String;)V"
+            "(ZLjava/lang/String;IIIIJIIILjava/lang/String;ZZZZZZLjava/lang/String;Ljava/lang/String;Ljava/lang/String;ZZ)V"
         );
         if (ctor == nullptr) {
             env->ExceptionClear();
@@ -1583,8 +1627,11 @@ JNIEXPORT jobject JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_queryVu
         jstring failureReason = newJniStringUtf8(env, info.failureReason);
         jstring deviceName = newJniStringUtf8(env, info.deviceName);
         jstring flagSources = newJniStringUtf8(env, info.flagSources);
+        jstring driverName = newJniStringUtf8(env, info.driverName);
+        jstring driverInfo = newJniStringUtf8(env, info.driverInfo);
         jobject result = nullptr;
-        if (failureReason != nullptr && deviceName != nullptr && flagSources != nullptr) {
+        if (failureReason != nullptr && deviceName != nullptr && flagSources != nullptr &&
+            driverName != nullptr && driverInfo != nullptr) {
             result = env->NewObject(
                 infoClass,
                 ctor,
@@ -1605,7 +1652,11 @@ JNIEXPORT jobject JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_queryVu
                 (jboolean) info.float16Int8,
                 (jboolean) info.timelineSemaphore,
                 (jboolean) info.externalMemoryHost,
-                flagSources
+                flagSources,
+                driverName,
+                driverInfo,
+                (jboolean) info.customDriverRequested,
+                (jboolean) info.customDriverLoaded
             );
         }
         if (env->ExceptionCheck()) {
@@ -1615,6 +1666,8 @@ JNIEXPORT jobject JNICALL Java_com_swordfish_libretrodroid_LibretroDroid_queryVu
         if (failureReason != nullptr) env->DeleteLocalRef(failureReason);
         if (deviceName != nullptr) env->DeleteLocalRef(deviceName);
         if (flagSources != nullptr) env->DeleteLocalRef(flagSources);
+        if (driverName != nullptr) env->DeleteLocalRef(driverName);
+        if (driverInfo != nullptr) env->DeleteLocalRef(driverInfo);
         env->DeleteLocalRef(infoClass);
         return result;
     } catch (std::exception& exception) {

@@ -268,10 +268,6 @@ oboe::DataCallbackResult Audio::onAudioReady(oboe::AudioStream *oboeStream, void
         needsFadeIn = true;
         consecutiveUnderruns = 0;
         resetTimeStretchState();
-        rateWindowInFrames = 0;
-        rateWindowExpected1x = 0.0;
-        rateWindowDt = 0.0;
-        lastObservedWrittenFrames = writtenFramesTotal.load(std::memory_order_relaxed);
         prebuffering.store(true, std::memory_order_relaxed);
     }
 
@@ -285,11 +281,20 @@ oboe::DataCallbackResult Audio::onAudioReady(oboe::AudioStream *oboeStream, void
     lastCallbackSpeed = currentSpeed;
     if (speedChanged) {
         effectiveFastForwardSpeed = currentSpeed;
+        smoothedFastForwardSpeed = currentSpeed;
+        recentFastForwardSpeed = currentSpeed;
         errorIntegral = 0.0;
         rateWindowInFrames = 0;
         rateWindowExpected1x = 0.0;
         rateWindowDt = 0.0;
         lastObservedWrittenFrames = writtenFramesTotal.load(std::memory_order_relaxed);
+    }
+
+    double streamRate = oboeStream != nullptr ? static_cast<double>(oboeStream->getSampleRate()) : 48000.0;
+    double dt = streamRate > 0.0 ? static_cast<double>(numFrames) / streamRate : 0.01;
+    double baseRate = baseConversionFactor.load(std::memory_order_acquire);
+    if (fastForward) {
+        trackFastForwardSpeed(currentSpeed, baseRate * static_cast<double>(numFrames), dt);
     }
 
     int32_t effectiveCapacity = fastForward
@@ -315,35 +320,10 @@ oboe::DataCallbackResult Audio::onAudioReady(oboe::AudioStream *oboeStream, void
         prebuffering.store(false, std::memory_order_relaxed);
         needsFadeIn = true;
         consecutiveUnderruns = 0;
-        rateWindowInFrames = 0;
-        rateWindowExpected1x = 0.0;
-        rateWindowDt = 0.0;
-        lastObservedWrittenFrames = writtenFramesTotal.load(std::memory_order_relaxed);
     }
-
-    double streamRate = oboeStream != nullptr ? static_cast<double>(oboeStream->getSampleRate()) : 48000.0;
-    double dt = streamRate > 0.0 ? static_cast<double>(numFrames) / streamRate : 0.01;
-    double baseRate = baseConversionFactor.load(std::memory_order_acquire);
-    uint64_t currentWritten = writtenFramesTotal.load(std::memory_order_relaxed);
-    uint64_t deltaWritten = currentWritten - lastObservedWrittenFrames;
-    lastObservedWrittenFrames = currentWritten;
 
     double effectiveSpeed = currentSpeed;
     if (fastForward) {
-        rateWindowInFrames += deltaWritten;
-        rateWindowExpected1x += baseRate * static_cast<double>(numFrames);
-        rateWindowDt += dt;
-        if (rateWindowDt >= FAST_FORWARD_RATE_WINDOW_SEC && rateWindowExpected1x > 0.0) {
-            if (rateWindowInFrames > 0) {
-                double measuredSpeed = static_cast<double>(rateWindowInFrames) / rateWindowExpected1x;
-                double maxTrackedSpeed = std::min(currentSpeed * 1.15, static_cast<double>(MAX_BUFFER_SPEED) * 1.15);
-                measuredSpeed = std::clamp(measuredSpeed, 0.5, maxTrackedSpeed);
-                effectiveFastForwardSpeed = effectiveFastForwardSpeed * 0.65 + measuredSpeed * 0.35;
-            }
-            rateWindowInFrames = 0;
-            rateWindowExpected1x = 0.0;
-            rateWindowDt = 0.0;
-        }
         effectiveSpeed = effectiveFastForwardSpeed;
         effectiveCapacity = std::clamp(computeBufferCapacity(effectiveSpeed), baseCapacityFrames, capacity);
     }
@@ -647,6 +627,48 @@ bool Audio::generateStretchHop(oboe::FifoBuffer& fifo, double factor, double tem
     return true;
 }
 
+void Audio::trackFastForwardSpeed(double currentSpeed, double expectedFrames, double dt) {
+    uint64_t currentWritten = writtenFramesTotal.load(std::memory_order_relaxed);
+    rateWindowInFrames += currentWritten - lastObservedWrittenFrames;
+    lastObservedWrittenFrames = currentWritten;
+    rateWindowExpected1x += expectedFrames;
+    rateWindowDt += dt;
+    if (rateWindowDt < FAST_FORWARD_RATE_WINDOW_SEC || rateWindowExpected1x <= 0.0) {
+        return;
+    }
+
+    double measuredSpeed = static_cast<double>(rateWindowInFrames) / rateWindowExpected1x;
+    rateWindowInFrames = 0;
+    rateWindowExpected1x = 0.0;
+    rateWindowDt = 0.0;
+    if (measuredSpeed <= 0.0) {
+        return;
+    }
+
+    measuredSpeed = std::clamp(
+        measuredSpeed,
+        smoothedFastForwardSpeed * FAST_FORWARD_MAX_SLOWDOWN,
+        currentSpeed * FAST_FORWARD_MAX_SPEEDUP
+    );
+    recentFastForwardSpeed = (recentFastForwardSpeed + measuredSpeed) * 0.5;
+    smoothedFastForwardSpeed =
+        smoothedFastForwardSpeed * FAST_FORWARD_EMA_KEEP + measuredSpeed * FAST_FORWARD_EMA_UPDATE;
+    if (std::abs(measuredSpeed - smoothedFastForwardSpeed) > smoothedFastForwardSpeed * FAST_FORWARD_JUMP_THRESHOLD) {
+        recentFastForwardSpeed = measuredSpeed;
+        smoothedFastForwardSpeed = measuredSpeed;
+    } else if (std::abs(recentFastForwardSpeed - smoothedFastForwardSpeed) >
+        smoothedFastForwardSpeed * FAST_FORWARD_CATCH_UP_THRESHOLD) {
+        smoothedFastForwardSpeed = recentFastForwardSpeed;
+    }
+
+    double lockThreshold = effectiveFastForwardSpeed >= currentSpeed
+        ? FAST_FORWARD_UNLOCK_THRESHOLD
+        : FAST_FORWARD_LOCK_THRESHOLD;
+    effectiveFastForwardSpeed = smoothedFastForwardSpeed >= currentSpeed * lockThreshold
+        ? currentSpeed
+        : std::clamp(smoothedFastForwardSpeed, 0.5, currentSpeed);
+}
+
 double Audio::computeDynamicBufferConversionFactor(double dt, bool freezeIntegral, int32_t capacity, bool fastForward) {
     double framesCapacityInBuffer = capacity;
     double framesAvailableInBuffer = fifoBuffer->getFullFramesAvailable();
@@ -655,7 +677,10 @@ double Audio::computeDynamicBufferConversionFactor(double dt, bool freezeIntegra
 
     if (fastForward) {
         errorIntegral = 0.0;
-        double proportionalAdjustment = std::clamp(FAST_FORWARD_KP * errorMeasure, -FAST_FORWARD_MAX_P, FAST_FORWARD_MAX_P);
+        bool holdingSpeed = effectiveFastForwardSpeed >= lastCallbackSpeed;
+        double gain = holdingSpeed ? FAST_FORWARD_KP : FAST_FORWARD_TRACKING_KP;
+        double limit = holdingSpeed ? FAST_FORWARD_MAX_P : FAST_FORWARD_TRACKING_MAX_P;
+        double proportionalAdjustment = std::clamp(gain * errorMeasure, -limit, limit);
         return 1.0 - proportionalAdjustment;
     }
 

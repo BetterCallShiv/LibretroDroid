@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.13.2)
+cmake_minimum_required(VERSION 3.14)
 
 # now build app's shared lib
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -std=c++17 -Wall")
@@ -244,6 +244,18 @@ target_compile_definitions(libretrodroid PRIVATE VK_NO_PROTOTYPES VK_USE_PLATFOR
 # Support 16k pages for Android 15
 target_link_options(libretrodroid PRIVATE "-Wl,-z,max-page-size=16384")
 
+if(CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a")
+    add_subdirectory(adrenotools)
+    foreach(hook_target hook_impl main_hook file_redirect_hook gsl_alloc_hook)
+        target_link_options(${hook_target} PRIVATE "-Wl,-z,max-page-size=16384")
+    endforeach()
+    target_compile_definitions(libretrodroid PRIVATE LIBRETRODROID_HAS_ADRENOTOOLS=1)
+    set(ADRENOTOOLS_LIB adrenotools)
+else()
+    target_compile_definitions(libretrodroid PRIVATE LIBRETRODROID_HAS_ADRENOTOOLS=0)
+    set(ADRENOTOOLS_LIB)
+endif()
+
 # add lib dependencies
 target_link_libraries(libretrodroid
                       android
@@ -253,4 +265,5 @@ target_link_libraries(libretrodroid
                       GLESv3
                       z
                       lrd_glslang
+                      ${ADRENOTOOLS_LIB}
 )

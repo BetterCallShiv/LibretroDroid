@@ -351,6 +351,19 @@ public class LibretroDroid {
         int sectorCount
     );
 
+    public static native boolean isCustomVulkanDriverSupported();
+
+    public static native boolean configureCustomVulkanDriver(
+        String hookLibDir,
+        String tmpLibDir,
+        String customDriverDir,
+        String customDriverName,
+        String fileRedirectDir,
+        boolean enableFileRedirect
+    );
+
+    public static native void clearCustomVulkanDriver();
+
     public static native VulkanSupportInfo queryVulkanSupport();
 
     public static native String coreIdentity();

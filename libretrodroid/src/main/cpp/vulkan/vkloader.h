@@ -11,6 +11,7 @@
 #include <vulkan/vulkan.h>
 #include "../log.h"
 #include <cstdint>
+#include <string>
 
 #define LIBRETRODROID_VK_TAG "LibretroDroid-VK"
 #define VKLOGI(...) ::libretrodroid::NativeLog::logPrint(ANDROID_LOG_INFO, LIBRETRODROID_VK_TAG, __VA_ARGS__)
@@ -145,9 +146,27 @@ struct VkDeviceFns {
     PFN_vkQueuePresentKHR vkQueuePresentKHR = nullptr;
 };
 
+struct VkCustomDriverConfig {
+    bool enabled = false;
+    std::string hookLibDir;
+    std::string tmpLibDir;
+    std::string customDriverDir;
+    std::string customDriverName;
+    std::string fileRedirectDir;
+    bool enableFileRedirect = false;
+};
+
 class VkLoader {
 public:
     static const char* const LIBRARY_NAME;
+
+    static bool isCustomDriverSupported();
+    static bool configureCustomDriver(const VkCustomDriverConfig& config);
+    static void clearCustomDriverConfig();
+    static bool isCustomDriverConfigured();
+    static std::string customDriverFullPath();
+    static bool isCustomDriverMappedInProcess();
+    static std::string lastLoadFailureReason();
 
     static bool load();
     static bool load(const char* libraryName);
